@@ -386,6 +386,19 @@ def test_falls_back_to_playwright_when_real_chrome_cannot_start(fake_playwright,
     fetcher.close()
 
 
+def test_falls_back_when_cdp_connection_fails(fake_playwright, fake_cdp_launch):
+    fake = fake_playwright(connect_error="connect ECONNREFUSED 127.0.0.1:9515")
+    proc = FakeProc()
+    fake_cdp_launch(proc=proc)
+
+    fetcher = browser.PageFetcher()
+    fetcher.start()
+
+    assert len(fake.chromium.calls) == 1          # 폴백으로 이어서 뜬다
+    assert proc.terminated is True                # 붙지 못한 크롬은 정리한다
+    fetcher.close()
+
+
 # ---------------------------------------------------------------- 영구 프로필(폴백)
 def test_start_uses_persistent_profile_in_data_dir(fake_playwright, no_real_chrome):
     fake = fake_playwright()
