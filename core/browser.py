@@ -179,6 +179,30 @@ def find_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+#: 창을 보이게(headless=False) 띄울 때 자동으로 넣는 인자.
+#: 예전 headless 실행이 프로필에 남긴 0x0·화면 밖 좌표로 열려 창이 안 보이는 일을 막는다.
+VISIBLE_WINDOW_FLAGS = (
+    "--new-window",
+    "--window-position=80,60",
+    "--window-size=1280,900",
+    "--disable-session-crashed-bubble",  # 비정상 종료한 프로필의 '복원' 풍선이 창을 가리지 않게
+)
+
+
+def _flag_present(extra: list[str], wanted: str) -> bool:
+    """`extra` 에 같은 인자가 이미 있는지. `--window-size=...` 처럼 값을 붙이는 인자는 이름으로 비교한다."""
+    if "=" in wanted:
+        name = wanted.split("=", 1)[0] + "="
+        return any(part.startswith(name) for part in extra)
+    return wanted in extra
+
+
+def visible_window_args(extra: tuple[str, ...] | list[str] = ()) -> list[str]:
+    """창을 보이게 띄울 때 필요한 인자 중 `extra` 에 아직 없는 것만 돌려준다."""
+    given = [str(part) for part in extra]
+    return [flag for flag in VISIBLE_WINDOW_FLAGS if not _flag_present(given, flag)]
+
+
 def cdp_launch_args(
     executable: str | Path,
     port: int,
@@ -186,7 +210,12 @@ def cdp_launch_args(
     headless: bool = True,
     extra: tuple[str, ...] | list[str] = (),
 ) -> list[str]:
-    """순수 크롬을 띄우는 명령줄. 자동화 플래그(--no-sandbox·--enable-automation)는 넣지 않는다."""
+    """순수 크롬을 띄우는 명령줄. 자동화 플래그(--no-sandbox·--enable-automation)는 넣지 않는다.
+
+    창을 보이게 할 때(headless=False)는 창 위치·크기를 함께 넘긴다 — 프로필에 남은
+    0x0·화면 밖 좌표로 열리면 사용자 눈에 창이 보이지 않기 때문이다.
+    `extra` 에 같은 인자가 이미 있으면 그 값을 그대로 두고 덧붙이지 않는다.
+    """
     args = [
         str(executable),
         f"--remote-debugging-port={int(port)}",
@@ -196,6 +225,8 @@ def cdp_launch_args(
     ]
     if headless:
         args.append("--headless=new")
+    else:
+        args.extend(visible_window_args(extra))
     args.extend(str(part) for part in extra)
     return args
 

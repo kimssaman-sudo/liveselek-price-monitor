@@ -323,6 +323,45 @@ def test_cdp_launch_args_visible_window_has_no_headless_flag(tmp_path):
     assert "--no-sandbox" not in args
 
 
+def test_cdp_launch_args_visible_window_gets_position_and_size(tmp_path):
+    """창을 보이게 띄울 때는 창 위치·크기를 넘긴다 — 프로필에 남은 0x0·화면 밖 좌표로 열리지 않게."""
+    args = browser.cdp_launch_args("/opt/chrome/chrome.exe", 9515, tmp_path, headless=False)
+
+    assert "--new-window" in args
+    assert "--window-position=80,60" in args
+    assert "--window-size=1280,900" in args
+    assert "--disable-session-crashed-bubble" in args
+    assert "--headless=new" not in args
+    # 자동화 표시 플래그는 창을 보이게 해도 절대 넣지 않는다
+    assert "--no-sandbox" not in args
+    assert "--enable-automation" not in args
+
+
+def test_cdp_launch_args_headless_has_no_window_flags(tmp_path):
+    args = browser.cdp_launch_args("/opt/chrome/chrome.exe", 9515, tmp_path, headless=True)
+
+    assert "--headless=new" in args
+    assert "--new-window" not in args
+    assert not any(arg.startswith("--window-position") for arg in args)
+    assert not any(arg.startswith("--window-size") for arg in args)
+    assert "--disable-session-crashed-bubble" not in args
+
+
+def test_cdp_launch_args_visible_window_keeps_explicit_extra_values(tmp_path):
+    """extra 에 이미 준 창 인자는 덧붙이지 않고 그 값을 그대로 둔다."""
+    extra = ("--window-position=0,0", "--window-size=800,600", "--new-window")
+    args = browser.cdp_launch_args("/opt/chrome/chrome.exe", 9515, tmp_path, headless=False, extra=extra)
+
+    assert args.count("--new-window") == 1
+    assert "--window-position=0,0" in args
+    assert "--window-position=80,60" not in args
+    assert "--window-size=800,600" in args
+    assert "--window-size=1280,900" not in args
+    assert "--disable-session-crashed-bubble" in args      # extra 에 없으면 기본값으로 넣는다
+    assert "--no-sandbox" not in args
+    assert "--enable-automation" not in args
+
+
 def test_automation_flags_constant_covers_both_flags():
     assert "--no-sandbox" in browser.AUTOMATION_FLAGS
     assert "--enable-automation" in browser.AUTOMATION_FLAGS
