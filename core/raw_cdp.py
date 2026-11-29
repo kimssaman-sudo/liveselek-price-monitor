@@ -824,7 +824,7 @@ class RawCDPPage:
         self.navigate(spec.home)
         self._wait_ms(settle_ms)
         # 홈에서 바로 확인 창이 뜨기도 한다 — 창이 보이면 사람이 풀 때까지 기다린다(아직 입력 전).
-        if not self.headless and self._needs_captcha_wait(self.outer_html(), spec):
+        if spec.key == "naver" and not self.headless and self._needs_captcha_wait(self.outer_html(), spec):
             self._wait_for_captcha_pass(spec)
 
         node_id = self.type_into_candidate(spec.selectors, word)
@@ -872,10 +872,10 @@ class RawCDPPage:
         self.navigate(url)
         self._wait_ms(settle_ms)
         spec = SITES.get(site_for_url(url) or "")
-        if not self.headless:
+        if not self.headless and spec is not None and spec.key == "naver":
+            # 확인 창이 떠 있으면 스크롤로 건드리지 않고 사람이 풀 때까지 기다린다.
             html = self.outer_html()
             if self._needs_captcha_wait(html, spec):
-                # 확인 창은 스크롤로 건드리지 않고 사람이 풀 때까지 기다린다.
                 return self._wait_for_captcha_pass(spec)
         if scroll:
             self.scroll()
