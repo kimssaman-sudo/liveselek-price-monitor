@@ -51,7 +51,7 @@ def looks_like_login_page(html: str) -> bool:
     text = html or ""
     title = re.search(r"<title[^>]*>(.*?)</title>", text, re.S | re.I)
     title_text = re.sub(r"\s+", " ", title.group(1)).strip() if title else ""
-    if "네이버" in title_text and "로그인" in title_text:
+    if "로그인" in title_text and ("네이버" in title_text or "naver" in title_text.lower()):
         return True
     if not any(marker in text for marker in LOGIN_MARKERS):
         return False

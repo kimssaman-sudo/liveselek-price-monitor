@@ -185,3 +185,19 @@ def test_login_page_with_products_is_parsed_normally(fixture_html):
         "<body>", "<body><a href=\"https://nid.naver.com/nidlogin.login\">로그인</a>"
     )
     assert naver_shopping.looks_like_login_page(html) is False
+
+
+def test_real_naver_login_redirect_page(fixture_html):
+    """2026-11-29 실제로 받은 페이지: 쿠키 없이 접속하면 title 'NAVER 로그인' 으로 넘어간다."""
+    html = fixture_html("naver_login_redirect.html")
+    assert "NAVER 로그인" in html
+    assert naver_shopping.looks_like_login_page(html) is True
+    assert naver_shopping.detect_block(html) == naver_shopping.LOGIN_REQUIRED_MESSAGE
+    with pytest.raises(naver_shopping.NaverShoppingBlocked) as caught:
+        naver_shopping.parse_search_html(html)
+    assert "'네이버·쿠팡 로그인 창 열기'" in str(caught.value)
+
+
+def test_english_login_title_is_detected_without_nid_marker():
+    html = "<html><head><title>NAVER 로그인</title></head><body><div>로그인</div></body></html>"
+    assert naver_shopping.looks_like_login_page(html) is True

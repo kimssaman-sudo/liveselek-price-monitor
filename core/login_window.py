@@ -49,8 +49,8 @@ SCRIPT_PATH = Path(__file__).resolve()
 def build_command(profile_dir: str | Path | None = None, python: str | None = None) -> list[str]:
     """로그인 창을 띄우는 별도 프로세스의 명령줄.
 
-    본체와 같은 가상환경의 파이썬을 쓰고, 프로필 폴더 경로를 인자로 넘긴다
-    (이 파일이 단독 스크립트로 실행되므로 core 패키지를 import 하지 않는다).
+    본체와 같은 가상환경의 파이썬을 쓰고, 프로필 폴더 경로를 인자로 넘긴다.
+    (이 파일이 단독 스크립트로 실행되므로 경로 하나만 있으면 동작한다.)
     """
     profile = Path(profile_dir) if profile_dir else paths.browser_profile_dir()
     return [python or sys.executable or "python", str(SCRIPT_PATH), str(profile)]
@@ -60,7 +60,7 @@ def explain_failure(text: str) -> str:
     """로그인 창 프로세스가 남긴 기록 → 사용자에게 보여 줄 한국어 안내."""
     raw = str(text or "")
     lowered = raw.lower()
-    if any(hint in lowered for hint in ("processsingleton", "singleton", "already in use", "user data directory", "lock")):
+    if any(hint in lowered for hint in ("processsingleton", "singletonlock", "singleton", "already in use", "user data directory")):
         return (
             "이미 같은 프로필을 쓰는 크롬 창이 열려 있습니다. "
             "점검 중인 크롬 창이나 이전에 연 로그인 창을 닫고 다시 눌러 주세요."
