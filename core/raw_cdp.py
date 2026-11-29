@@ -202,7 +202,12 @@ class _Reader:
 
     def read_exact(self, count: int) -> bytes:
         while len(self.buffer) < count:
-            chunk = self.sock.recv(self.chunk_size)
+            try:
+                chunk = self.sock.recv(self.chunk_size)
+            except socket.timeout as exc:
+                raise RawCDPError("브라우저 응답을 기다리다 시간이 초과했습니다.") from exc
+            except OSError as exc:
+                raise RawCDPError(f"브라우저와의 연결이 끊어졌습니다: {exc}") from exc
             if not chunk:
                 raise RawCDPError("브라우저와의 연결이 끊어졌습니다(크롬이 닫혔을 수 있습니다).")
             self.buffer += chunk
@@ -285,13 +290,17 @@ class WebSocketClient:
         self.handshake_key = websocket_key()
         self.sock.sendall(build_handshake(host, port, path, self.handshake_key))
         response = read_handshake_response(self.sock)
-        status, headers = parse_http_response(response)
+        # 헤더 뒤에 첫 프레임의 앞부분이 같이 왔을 수 있으므로 버리지 않고 넘긴다.
+        header, _, leftover = response.partition(b"\r\n\r\n")
+        status, headers = parse_http_response(header + b"\r\n\r\n")
         if status != 101:
             raise RawCDPError(f"브라우저가 WebSocket 연결을 거절했습니다(HTTP {status}).")
         expected = accept_for(self.handshake_key)
         if headers.get("sec-websocket-accept") != expected:
             raise RawCDPError("브라우저의 WebSocket 응답 확인값이 맞지 않습니다.")
         self._reader = _Reader(self.sock)
+        if leftover:
+            self._reader.buffer += leftover
         return self
 
     # -------------------------------------------------------------- 송수신

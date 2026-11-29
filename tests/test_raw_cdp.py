@@ -537,3 +537,21 @@ def test_websocket_client_talks_to_real_server():
     finally:
         client.close()
         loop.call_soon_threadsafe(state["server"].close)
+
+
+def test_websocket_keeps_bytes_that_arrived_with_handshake():
+    """101 응답 뒤에 첫 프레임이 같이 와도 잎어버리지 않고 다음 수신에서 읽는다."""
+    sock = FakeSocket()
+    client = raw_cdp.WebSocketClient("ws://127.0.0.1:9222/devtools/page/X", sock=sock)
+    original_sendall = sock.sendall
+
+    def sendall_then_answer(data):
+        original_sendall(data)
+        key = [line for line in data.decode("ascii").split("\r\n") if line.startswith("Sec-WebSocket-Key: ")][0]
+        sock.incoming += _handshake_response(key.split(": ", 1)[1])
+        sock.incoming += _server_text('{"id":1,"result":{"ok":true}}')
+
+    sock.sendall = sendall_then_answer
+    client.connect()
+
+    assert client.recv_text() == '{"id":1,"result":{"ok":true}}'

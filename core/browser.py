@@ -1,22 +1,24 @@
-"""설치된 실제 크롬(CDP)으로 페이지 HTML 을 가져오는 도구.
+"""설치된 실제 크롬을 조종해 페이지 HTML 을 가져오는 도구.
 
 쿠팡·네이버 쇼핑은 프로그램이 그냥 접속하면 막는 경우가 많고, 요즘은 **로그인을 요구**하기도 한다.
 그래서
 - 이 PC에 설치된 **진짜 크롬**을 `--remote-debugging-port` 만 주고 직접 띄운 뒤(자동화 플래그 없이)
-  Playwright 는 그 크롬에 `connect_over_cdp` 로 붙기만 한다 → `--no-sandbox` 경고 배너와
-  Playwright 자동화 지문이 사라진다(쿠팡 Akamai·네이버 쇼핑 차단 완화).
+  **Playwright 없이** `core/raw_cdp.py` 의 순수 CDP 클라이언트로만 붙는다 → `--no-sandbox` 경고 배너가
+  없고, Playwright 가 넣는 `Runtime.enable`·`addScriptToEvaluateOnNewDocument` 흔적도 없다
+  (쿠팡 Akamai·네이버 쇼핑 봇 탐지 회피).
 - 설치된 크롬/엣지를 못 찾았을 때만 Playwright 내장 크로미움을 쓴다. 이때도 기본 인자에서
-  `--enable-automation`, `--no-sandbox` 를 빼 낸다(`ignore_default_args`).
+  `--enable-automation`, `--no-sandbox` 를 빼 내고 `add_init_script` 는 넣지 않는다.
 - 실제 크롬과 같은 **영구 프로필**(data/browser_profile)을 쓴다 → 한 번 로그인하면 쿠키·세션이 남아 다음 점검 때도 유지된다
 - 헤더·User-Agent 를 인위적으로 바꾸지 않고 크롬 기본 값을 그대로 쓴다 → 봇 탐지를 줄인다
-- 검색 페이지로 바로 들어가지 않고 사이트 홈을 한 번 거쳐 쿠키를 받은 뒤 검색한다(한 회차에 한 번)
+- 검색은 홈 → 검색창에 입력 → Enter → 스크롤 순서(사람과 같은 동작). 검색창을 못 찾았을 때만
+  검색 주소로 들어간다
 - 한 번 띄운 브라우저를 점검 한 회차 동안 재사용한다
 
 주의: 프로필 하나를 두 프로그램이 동시에 쓸 수는 없다.
 '네이버·쿠팡 로그인 창 열기'로 띄운 창이 열려 있는 동안에는 점검이 프로필을 잠글 수 없으므로,
 그때는 안내 문구와 함께 BrowserUnavailable 을 올린다(창을 닫으면 다시 된다).
 
-차단(403/418/429)이나 시간 초과는 예외로 알려 주고, 부르는 쪽에서 기록만 하고 넘어간다.
+차단(403/418/429)·차단 페이지·시간 초과는 예외로 알려 주고, 부르는 쪽에서 기록만 하고 넘어간다.
 """
 
 from __future__ import annotations
