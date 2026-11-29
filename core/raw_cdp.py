@@ -13,16 +13,21 @@ CDPConnection.send() 가 이 셋을 막는다 — 실수로도 나가지 않는�
 
 쓰는 메서드
     ``Page.enable``, ``Page.navigate``, ``DOM.getDocument``, ``DOM.querySelector``,
-    ``DOM.focus``, ``DOM.getOuterHTML``, ``Input.insertText``, ``Input.dispatchKeyEvent``,
-    ``Input.dispatchMouseEvent``(마우스 휠 스크롤), ``Browser.close``
+    ``DOM.querySelectorAll``, ``DOM.getBoxModel``, ``DOM.focus``, ``DOM.getOuterHTML``,
+    ``Input.insertText``, ``Input.dispatchKeyEvent``, ``Input.dispatchMouseEvent``(마우스 휠 스크롤),
+    ``Browser.close``
 
 사람처럼 검색하는 흐름(``RawCDPPage.search``)
 1. 사이트 홈으로 이동 → 3초 대기(쿠키·JS 센서가 끝날 때까지)
-2. ``DOM.getDocument`` → ``DOM.querySelector`` 로 검색창을 찾아 ``DOM.focus``
-   → ``Input.insertText`` 로 검색어 입력 → ``Input.dispatchKeyEvent`` 로 Enter
-3. 3.5초 대기 → 마우스 휠로 한 번 스크롤 → 1초 대기
-4. ``DOM.getDocument(depth=-1)`` + ``DOM.getOuterHTML`` 로 화면 전체 HTML 을 읽어 돌려준다
-검색창을 못 찾았거나 Enter 로 결과가 열리지 않았을 때만 검색 주소로 직접 이동한다(폴백).
+2. ``DOM.getDocument`` → ``DOM.querySelectorAll`` 로 검색창 **후보를 모두** 모으고,
+   화면에 보이는 요소(``DOM.getBoxModel`` 성공)를 앞세워 ``DOM.focus`` → ``Input.insertText``
+   를 차례로 시도한다. ``DOM.focus`` 가 ``Element is not focusable`` 로 거부하면 다음 후보로 넘어간다.
+3. 입력에 성공한 후보에서 ``Input.dispatchKeyEvent`` 로 Enter
+4. 3.5초 대기 → 마우스 휠로 한 번 스크롤 → 1초 대기
+5. ``DOM.getDocument(depth=-1)`` + ``DOM.getOuterHTML`` 로 화면 전체 HTML 을 읽어 돌려준다
+검색창 후보가 없거나 **모든 후보에서 포커스·입력이 실패하면** 예외로 끝내지 않고
+검색 주소(``fallback_url``)로 직접 이동한다(폴백, ``used_search_url_fallback=True``).
+Enter 로 결과가 열리지 않았을 때도 같은 폴백을 한 번 쓴다.
 """
 
 from __future__ import annotations
@@ -52,6 +57,8 @@ ALLOWED_METHODS = (
     "Page.navigate",
     "DOM.getDocument",
     "DOM.querySelector",
+    "DOM.querySelectorAll",
+    "DOM.getBoxModel",
     "DOM.focus",
     "DOM.getOuterHTML",
     "Input.insertText",
@@ -621,21 +628,73 @@ class RawCDPPage:
             raise RawCDPError("페이지 문서를 읽지 못했습니다.")
         return int(node_id)
 
-    def find_node(self, selectors: Iterable[str]) -> int:
-        """CSS 선택자들 중 처음으로 찾히는 요소의 nodeId(없으면 0)."""
+    def find_nodes(self, selectors: Iterable[str]) -> list[int]:
+        """CSS 선택자들에 맞는 **모든** 요소의 nodeId(선택자 순서, 중복 없음).
+
+        같은 검색창이 여러 선택자에 걸리거나, 화면에 숨은 복제 검색창이 첫 번째로
+        잡히는 사이트가 있어서(네이버 쇼핑) 하나만 고르지 않고 후보를 모두 모은다.
+        """
         root = self.document_root(depth=0)
+        found: list[int] = []
+        seen: set[int] = set()
         for selector in selectors:
             try:
-                result = self._send("DOM.querySelector", {"nodeId": root, "selector": selector})
+                result = self._send("DOM.querySelectorAll", {"nodeId": root, "selector": selector})
             except CDPProtocolError:
                 continue  # 잘못된 선택자는 건너뛴다
-            node_id = result.get("nodeId") or 0
-            if node_id:
-                return int(node_id)
-        return 0
+            for node_id in result.get("nodeIds") or []:
+                try:
+                    value = int(node_id)
+                except (TypeError, ValueError):
+                    continue
+                if value and value not in seen:
+                    seen.add(value)
+                    found.append(value)
+        return found
+
+    def find_node(self, selectors: Iterable[str]) -> int:
+        """CSS 선택자들 중 처음으로 찾히는 요소의 nodeId(없으면 0). 호환용."""
+        nodes = self.find_nodes(selectors)
+        return nodes[0] if nodes else 0
+
+    def visible_nodes(self, node_ids: Iterable[int]) -> list[int]:
+        """후보 중 화면에 보이는 요소(``DOM.getBoxModel`` 성공)를 앞으로 보낸 목록.
+
+        숨은 검색창이 ``Element is not focusable`` 로 거부되어도 보이는 검색창을
+        먼저 만나도록 순서만 바꾼다(보이지 않는 후보도 버리지 않고 뒤에 남긴다).
+        """
+        ids = [int(node_id) for node_id in node_ids if node_id]
+        if not ids or self.connection is None:
+            return ids
+        visible: list[int] = []
+        hidden: list[int] = []
+        for node_id in ids:
+            try:
+                self._send("DOM.getBoxModel", {"nodeId": int(node_id)})
+            except CDPProtocolError:
+                hidden.append(node_id)
+                continue
+            visible.append(node_id)
+        return visible + hidden
 
     def focus(self, node_id: int) -> None:
         self._send("DOM.focus", {"nodeId": int(node_id)})
+
+    def type_into_candidate(self, selectors: Iterable[str], text: str) -> int:
+        """검색창 후보를 차례로 시도해 글자를 넣는다. 성공한 후보의 nodeId(전부 실패하면 0).
+
+        ``DOM.focus`` 가 ``Element is not focusable`` 같은 오류(``CDPProtocolError``)를
+        내면 그 후보는 건너뛰고 다음 후보로 간다. 브라우저 연결 자체가 끊긴 오류는
+        후보를 바꿔도 풀리지 않으므로 그대로 올린다.
+        """
+        for node_id in self.visible_nodes(self.find_nodes(selectors)):
+            try:
+                self.focus(node_id)
+                self.insert_text(text)
+            except CDPProtocolError:
+                continue
+            return int(node_id)
+        return 0
 
     def insert_text(self, text: str) -> None:
         """포커스된 입력창에 사람이 타이핑하듯 글자를 넣는다."""
@@ -674,8 +733,13 @@ class RawCDPPage:
         submit_wait_ms: int = SUBMIT_WAIT_MS,
         scroll: bool = True,
         scroll_wait_ms: int = SCROLL_WAIT_MS,
+        fallback_url: str | None = None,
     ) -> str:
-        """홈 → 검색창 입력 → Enter → 스크롤 → HTML."""
+        """홈 → 검색창 입력 → Enter → 스크롤 → HTML.
+
+        검색창에 입력하지 못하면 ``fallback_url``(없으면 사이트 규격의 검색 주소)로
+        직접 이동한다. 예외로 끝내지 않아 한 사이트의 검색창이 막혀도 점검이 이어진다.
+        """
         key = normalize_site(site)
         if key is None:
             raise RawCDPError(f"어느 사이트인지 알 수 없습니다: {site}")
@@ -684,19 +748,19 @@ class RawCDPPage:
         if not word:
             raise RawCDPError("검색어가 비어 있습니다.")
 
+        direct_url = str(fallback_url or spec.search_url(word))
+
         self.navigate(spec.home)
         self._wait_ms(settle_ms)
 
-        node_id = self.find_node(spec.selectors)
+        node_id = self.type_into_candidate(spec.selectors, word)
         if node_id:
-            self.focus(node_id)
-            self.insert_text(word)
             self.press_enter()
             self._wait_ms(submit_wait_ms)
         else:
-            # 검색창을 못 찾았을 때만 검색 주소로 직접 들어간다.
+            # 검색창을 못 찾았거나 모든 후보가 포커스·입력을 거부했을 때 검색 주소로 직접 들어간다.
             self.used_search_url_fallback = True
-            self.navigate(spec.search_url(word))
+            self.navigate(direct_url)
             self._wait_ms(settle_ms)
 
         if scroll:
@@ -707,7 +771,7 @@ class RawCDPPage:
         if node_id and not self._looks_like_results(html, spec):
             # Enter 로 결과가 열리지 않은 경우(자동완성·팝업 등) 한 번만 주소로 직접 확인한다.
             self.used_search_url_fallback = True
-            self.navigate(spec.search_url(word))
+            self.navigate(direct_url)
             self._wait_ms(settle_ms)
             if scroll:
                 self.scroll()

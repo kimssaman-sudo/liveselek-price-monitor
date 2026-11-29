@@ -64,9 +64,22 @@ class FakeWSClient:
 
 
 class FakeCDP:
-    """RawCDPPage 가 쓰는 connection 대역. 보낸 메서드를 모두 기록한다."""
+    """RawCDPPage 가 쓰는 connection 대역. 보낸 메서드를 모두 기록한다.
 
-    def __init__(self, html=None, input_node=42, results=True):
+    ``focus_failures`` 에 든 nodeId 의 ``DOM.focus`` 는 실제 크롬처럼
+    ``Element is not focusable`` 오류를 낸다. ``box_failures`` 는 getBoxModel 실패(숨은 요소).
+    """
+
+    def __init__(
+        self,
+        html=None,
+        input_node=42,
+        results=True,
+        input_nodes=None,
+        focus_failures=(),
+        box_failures=(),
+        insert_failures=0,
+    ):
         self.calls = []
         self.closed = False
         self.html = html if html is not None else (
@@ -74,16 +87,36 @@ class FakeCDP:
             + ("내용 " * 300)
             + "</body></html>"
         )
-        self.input_node = input_node
+        if input_nodes is None:
+            input_nodes = [input_node] if input_node else []
+        self.input_nodes = [int(node) for node in input_nodes]
+        self.focus_failures = set(int(node) for node in focus_failures)
+        self.box_failures = set(int(node) for node in box_failures)
+        #: 앞에서부터 이 횟수만큼 Input.insertText 를 실패시킨다(포커스는 되는데 입력이 안 되는 경우).
+        self.insert_failures = int(insert_failures)
         if not results:
             self.html = "<html><body>" + ("결과 없음 " * 200) + "</body></html>"
 
     def send(self, method, params=None):
         self.calls.append((method, params))
+        params = params or {}
         if method == "DOM.getDocument":
             return {"root": {"nodeId": 1}}
         if method == "DOM.querySelector":
-            return {"nodeId": self.input_node}
+            return {"nodeId": self.input_nodes[0] if self.input_nodes else 0}
+        if method == "DOM.querySelectorAll":
+            return {"nodeIds": list(self.input_nodes)}
+        if method == "DOM.getBoxModel":
+            if int(params.get("nodeId") or 0) in self.box_failures:
+                raise raw_cdp.CDPProtocolError("DOM.getBoxModel 실패: Could not compute box model")
+            return {"model": {}}
+        if method == "DOM.focus":
+            if int(params.get("nodeId") or 0) in self.focus_failures:
+                raise raw_cdp.CDPProtocolError("DOM.focus 실패: Element is not focusable")
+            return {}
+        if method == "Input.insertText" and self.insert_failures > 0:
+            self.insert_failures -= 1
+            raise raw_cdp.CDPProtocolError("Input.insertText 실패: Element is not focusable")
         if method == "DOM.getOuterHTML":
             return {"outerHTML": self.html}
         return {}
@@ -321,7 +354,7 @@ def test_search_types_keyword_and_presses_enter():
     assert methods[0] == "Page.enable"               # 이동 전에 한 번만
     assert methods.count("Page.enable") == 1
     assert cdp.params_for("Page.navigate")[0] == {"url": "https://www.coupang.com"}
-    assert 'input[name="q"]' in cdp.params_for("DOM.querySelector")[0]["selector"]
+    assert 'input[name="q"]' in cdp.params_for("DOM.querySelectorAll")[0]["selector"]
     assert cdp.params_for("DOM.focus")[0] == {"nodeId": 42}
     assert cdp.params_for("Input.insertText")[0] == {"text": "무선 청소기"}
     key_events = cdp.params_for("Input.dispatchKeyEvent")
@@ -363,6 +396,93 @@ def test_search_falls_back_to_search_url_when_box_not_found():
     ]
     assert page.used_search_url_fallback is True
     assert "Input.insertText" not in cdp.methods()
+
+
+def test_search_types_into_next_candidate_when_first_is_not_focusable():
+    """네이버 쇼핑: 첫 검색창이 'Element is not focusable'이면 다음 보이는 검색창에 입력한다."""
+    cdp = FakeCDP(
+        html='<html><body><div class="productTitle">상품</div>' + ("내용 " * 300) + "</body></html>",
+        input_nodes=[11, 22],
+        focus_failures={11},
+    )
+    page = raw_cdp.RawCDPPage(cdp)
+
+    html = page.search("naver", "무선 청소기", settle_ms=0, submit_wait_ms=0, scroll_wait_ms=0)
+
+    assert [params["nodeId"] for params in cdp.params_for("DOM.focus")] == [11, 22]
+    assert cdp.params_for("Input.insertText") == [{"text": "무선 청소기"}]
+    assert [event["type"] for event in cdp.params_for("Input.dispatchKeyEvent")] == ["keyDown", "keyUp"]
+    assert page.used_search_url_fallback is False
+    assert [params["url"] for params in cdp.params_for("Page.navigate")] == ["https://shopping.naver.com"]
+    assert "productTitle" in html
+
+
+def test_search_tries_visible_candidate_before_hidden_one():
+    """문서에서 먼저 나와도 숨은 요소(getBoxModel 실패)보다 보이는 검색창을 먼저 포커스한다."""
+    cdp = FakeCDP(
+        html='<html><body><div class="productTitle">상품</div>' + ("내용 " * 300) + "</body></html>",
+        input_nodes=[5, 9],
+        box_failures={5},
+    )
+    page = raw_cdp.RawCDPPage(cdp)
+
+    page.search("naver", "청소기", settle_ms=0, submit_wait_ms=0, scroll_wait_ms=0)
+
+    assert [params["nodeId"] for params in cdp.params_for("DOM.focus")] == [9]
+    assert page.used_search_url_fallback is False
+
+
+def test_search_moves_to_next_candidate_when_insert_text_fails():
+    """포커스는 되는데 글자 입력이 거부되면 다음 후보로 넘어간다."""
+    cdp = FakeCDP(
+        html='<html><body><div class="productTitle">상품</div>' + ("내용 " * 300) + "</body></html>",
+        input_nodes=[11, 22],
+        insert_failures=1,
+    )
+    page = raw_cdp.RawCDPPage(cdp)
+
+    page.search("naver", "청소기", settle_ms=0, submit_wait_ms=0, scroll_wait_ms=0)
+
+    assert [params["nodeId"] for params in cdp.params_for("DOM.focus")] == [11, 22]
+    assert cdp.params_for("Input.insertText")[-1] == {"text": "청소기"}
+    assert page.used_search_url_fallback is False
+
+
+def test_search_falls_back_to_url_when_no_candidate_is_focusable():
+    """모든 후보가 focusable이 아니면 예외 대신 검색 주소로 들어가 결과를 읽는다."""
+    cdp = FakeCDP(
+        html='<html><body><div class="productTitle">상품</div>' + ("내용 " * 300) + "</body></html>",
+        input_nodes=[11, 22],
+        focus_failures={11, 22},
+    )
+    page = raw_cdp.RawCDPPage(cdp)
+
+    html = page.search("naver", "청소기", settle_ms=0, submit_wait_ms=0, scroll_wait_ms=0)
+
+    assert [params["url"] for params in cdp.params_for("Page.navigate")] == [
+        "https://shopping.naver.com",
+        "https://search.shopping.naver.com/search/all?query=%EC%B2%AD%EC%86%8C%EA%B8%B0&sort=asc",
+    ]
+    assert page.used_search_url_fallback is True
+    assert "Input.insertText" not in cdp.methods()
+    assert "Input.dispatchKeyEvent" not in cdp.methods()
+    assert "productTitle" in html
+
+
+def test_search_prefers_given_fallback_url():
+    """호출한 쪽이 준 fallback_url 이 있으면 사이트 규격 주소 대신 그 주소로 간다."""
+    cdp = FakeCDP(
+        html='<html><body><div class="productTitle">상품</div>' + ("내용 " * 300) + "</body></html>",
+        input_nodes=[11],
+        focus_failures={11},
+    )
+    page = raw_cdp.RawCDPPage(cdp)
+    given = "https://search.shopping.naver.com/search/all?query=%EC%B2%AD%EC%86%8C%EA%B8%B0&pagingIndex=2"
+
+    page.search("naver", "청소기", settle_ms=0, scroll_wait_ms=0, fallback_url=given)
+
+    assert [params["url"] for params in cdp.params_for("Page.navigate")] == ["https://shopping.naver.com", given]
+    assert page.used_search_url_fallback is True
 
 
 def test_search_retries_with_url_when_enter_produced_no_results():

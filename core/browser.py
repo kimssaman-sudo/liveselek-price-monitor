@@ -675,7 +675,14 @@ class PageFetcher:
         if self._raw is not None and key:
             home_wait = max(int(settle_ms or 0), raw_cdp.HOME_SETTLE_MS)
             try:
-                content = self._raw.page.search(key, word, settle_ms=home_wait, scroll=scroll)
+                content = self._raw.page.search(
+                    key,
+                    word,
+                    settle_ms=home_wait,
+                    scroll=scroll,
+                    # 검색창 후보가 모두 막혔을 때는 준비된 검색 주소로 그대로 들어간다.
+                    fallback_url=fallback_url or raw_cdp.SITES[key].search_url(word),
+                )
             except raw_cdp.RawCDPError as exc:
                 raise BrowserError(f"페이지를 열지 못했습니다: {exc}") from exc
             self._warmed.add(raw_cdp.SITES[key].home)
@@ -771,7 +778,7 @@ class PageFetcher:
         try:
             if site and keyword:
                 home_wait = max(int(settle_ms or 0), raw_cdp.HOME_SETTLE_MS)
-                content = raw.search(site, keyword, settle_ms=home_wait, scroll=scroll)
+                content = raw.search(site, keyword, settle_ms=home_wait, scroll=scroll, fallback_url=url)
                 self._warmed.add(raw_cdp.SITES[site].home)
             else:
                 home = self._take_warmup(url)

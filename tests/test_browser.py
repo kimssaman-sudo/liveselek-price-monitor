@@ -174,7 +174,7 @@ class FakeRawPage:
         self.close_browser_called = False
         self.on_close_browser = on_close_browser
 
-    def search(self, site, keyword, settle_ms=3000, submit_wait_ms=3500, scroll=True, scroll_wait_ms=1000):
+    def search(self, site, keyword, settle_ms=3000, submit_wait_ms=3500, scroll=True, scroll_wait_ms=1000, fallback_url=None):
         self.search_calls.append((site, keyword, settle_ms, scroll))
         return self.html
 
@@ -841,7 +841,7 @@ def test_raw_search_flow_visits_home_and_returns_html(fake_raw_page):
     raw_page = browser.raw_cdp.RawCDPPage(connection=None)
     events = []
     raw_page.navigate = lambda url: events.append(("navigate", url))
-    raw_page.find_node = lambda selectors: 42
+    raw_page.find_nodes = lambda selectors: [42]
     raw_page.focus = lambda node_id: events.append(("focus", node_id))
     raw_page.insert_text = lambda text: events.append(("type", text))
     raw_page.press_enter = lambda: events.append(("enter",))
@@ -862,7 +862,7 @@ def test_raw_search_falls_back_to_search_url_when_box_missing():
     raw_page = browser.raw_cdp.RawCDPPage(connection=None)
     events = []
     raw_page.navigate = lambda url: events.append(url)
-    raw_page.find_node = lambda selectors: 0
+    raw_page.find_nodes = lambda selectors: []
     raw_page.scroll = lambda: None
     raw_page.outer_html = lambda: "<html>" + ("결과 " * 300) + "</html>"
 
