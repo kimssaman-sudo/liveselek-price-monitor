@@ -29,7 +29,11 @@ LOCK = threading.RLock()
 
 MAX_HISTORY = 3000
 
+#: 설정 파일 구조가 바뀔 때 올리는 번호. 예전에 저장된 파일은 :func:`_migrate_settings` 가 손본다.
+SETTINGS_VERSION = 2
+
 DEFAULT_SETTINGS: dict[str, Any] = {
+    "settings_version": SETTINGS_VERSION,
     "naver": {
         "mode": "auto",  # auto | api | page
         "client_id": "",
@@ -37,7 +41,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "display": 30,
     },
     "browser": {
-        "headless": True,
+        #: False = 창 보이기(기본값). 네이버 쇼핑은 --headless=new 창을 거의 항상
+        #: '자동 접속 확인(CAPTCHA)'으로 막으므로, 설치된 실제 크롬을 보이는 창으로 띄운다.
+        "headless": False,
         "timeout_seconds": 45,
         "delay_min": 3.0,
         "delay_max": 6.0,
@@ -141,11 +147,48 @@ def merge_settings(base: dict, extra: dict) -> dict:
     return _deep_merge(base, extra)
 
 
+def _migrate_settings(stored: dict) -> tuple[dict, bool]:
+    """예전 설정 파일을 지금 기본값에 맞게 손본다 → (손본 사본, 바뀌었는지).
+
+    v2: 예전 기본값은 ``browser.headless = True``(창 숨김)였고, 그 값이 파일에 저장돼 있으면
+    네이버 쇼핑이 계속 '자동 접속 확인(CAPTCHA)'으로 막힌다. 한 번만 창 보이기로 바꾸고
+    ``browser.headless_migrated`` 에 남겨 설정 화면에서 안내할 수 있게 한다.
+    (사용자가 설정 화면에서 직접 고른 값은 settings_version 이 올라가 있어 건드리지 않는다.)
+    """
+    data = copy.deepcopy(stored) if isinstance(stored, dict) else {}
+    try:
+        version = int(data.get("settings_version") or 1)
+    except (TypeError, ValueError):
+        version = 1
+    changed = False
+    if version < 2:
+        raw_browser = data.get("browser")
+        browser = copy.deepcopy(raw_browser) if isinstance(raw_browser, dict) else {}
+        # 값이 굳이 저장돼 있지 않으면 새 기본값(창 보이기)을 그대로 따르면 된다.
+        if browser.get("headless") is True:  # 예전 기본값(창 숨김)이 저장된 경우만 바꾼다
+            browser["headless"] = False
+            browser["headless_migrated"] = True
+            changed = True
+        data["browser"] = browser
+    if version < SETTINGS_VERSION:
+        data["settings_version"] = SETTINGS_VERSION
+        changed = True
+    return data, changed
+
+
 # ---------------------------------------------------------------- 설정
 def load_settings() -> dict:
     with LOCK:
         stored = read_json(paths.settings_file(), {})
-        merged = _deep_merge(DEFAULT_SETTINGS, stored if isinstance(stored, dict) else {})
+        stored = stored if isinstance(stored, dict) else {}
+        migrated, changed = _migrate_settings(stored)
+        merged = _deep_merge(DEFAULT_SETTINGS, migrated)
+        if changed and stored:
+            # 바뀐 값을 파일에도 남겨, 다음 실행부터 같은 변환이 반복되지 않게 한다.
+            try:
+                write_json(paths.settings_file(), merged)
+            except OSError:
+                pass
     return merged
 
 

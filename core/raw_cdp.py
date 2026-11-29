@@ -28,6 +28,12 @@ CDPConnection.send() 가 이 셋을 막는다 — 실수로도 나가지 않는�
 검색창 후보가 없거나 **모든 후보에서 포커스·입력이 실패하면** 예외로 끝내지 않고
 검색 주소(``fallback_url``)로 직접 이동한다(폴백, ``used_search_url_fallback=True``).
 Enter 로 결과가 열리지 않았을 때도 같은 폴백을 한 번 쓴다.
+
+네이버 '자동 접속 확인'(CAPTCHA)
+``--headless=new`` 로 숨긴 창에서는 네이버 쇼핑이 거의 항상 확인 창을 띄운다. 그래서 기본값은
+창 보이기(``headless=False``)이고, 창이 보이는 상태에서 확인 창이 감지되면 바로 실패하지 않고
+최대 45초 동안 2초 간격으로 DOM 을 다시 읽으며 사용자가 한 번 클릭해 통과하기를 기다린다
+(``_wait_for_captcha_pass``). 결과 마커가 뜨거나 확인 창이 사라지면 즉시 그 HTML 을 돌려준다.
 """
 
 from __future__ import annotations
@@ -35,6 +41,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
+import math
 import os
 import socket
 import struct
@@ -43,6 +51,8 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Iterable
 from urllib.parse import parse_qs, quote, urlparse
+
+log = logging.getLogger(__name__)
 
 #: 이 클라이언트가 절대 보내면 안 되는 CDP 메서드(봇 탐지의 사이드채널).
 FORBIDDEN_METHODS = (
@@ -80,6 +90,13 @@ OP_PONG = 0xA
 HOME_SETTLE_MS = 3000
 SUBMIT_WAIT_MS = 3500
 SCROLL_WAIT_MS = 1000
+
+#: 네이버 '자동 접속 확인'(CAPTCHA)을 알아보는 문구.
+CAPTCHA_MARKERS = ("자동 접속 확인", "보안 확인", "captcha")
+
+#: 창이 보이는 상태에서 CAPTCHA 가 떴을 때, 사람이 한 번 풀 때까지 기다리는 시간(초)과 확인 간격(초).
+CAPTCHA_WAIT_SECONDS = 45.0
+CAPTCHA_POLL_SECONDS = 2.0
 
 
 class RawCDPError(Exception):
@@ -581,11 +598,31 @@ def keyword_from_url(url: str) -> str:
     return ""
 
 
+def looks_like_captcha(html: str) -> bool:
+    """HTML 앞부분에 네이버 '자동 접속 확인'(CAPTCHA) 문구가 있는지.
+
+    띄어쓰기·대소문자가 달라도 잡히도록 공백을 지우고 비교한다.
+    """
+    head = (html or "")[:5000]
+    compact = "".join(head.split()).lower()
+    return any("".join(marker.split()).lower() in compact for marker in CAPTCHA_MARKERS)
+
+
 # ---------------------------------------------------------------- 페이지 조종
 class RawCDPPage:
     """페이지 탭 하나를 CDP 로 다룬다(사람 입력 흉내 + HTML 읽기)."""
 
-    def __init__(self, connection: CDPConnection | None = None, port: int | None = None, timeout: float = 60.0, sleep=time.sleep):
+    def __init__(
+        self,
+        connection: CDPConnection | None = None,
+        port: int | None = None,
+        timeout: float = 60.0,
+        sleep=time.sleep,
+        headless: bool = True,
+        captcha_wait_seconds: float = CAPTCHA_WAIT_SECONDS,
+        captcha_poll_seconds: float = CAPTCHA_POLL_SECONDS,
+        on_captcha=None,
+    ):
         self.connection = connection
         self.port = int(port) if port is not None else None
         self.timeout = float(timeout)
@@ -593,10 +630,30 @@ class RawCDPPage:
         self._page_enabled = False
         #: 검색창 입력 대신 검색 주소로 직접 들어간 경우 True(진단·보고용).
         self.used_search_url_fallback = False
+        #: 창을 숨겼는지(headless). 숨긴 창에서는 확인 창을 풀 수 없으므로 기다릴 이유가 없다.
+        self.headless = bool(headless)
+        #: 확인 창이 떴을 때 사람이 풀 때까지 기다리는 시간·확인 간격(초).
+        self.captcha_wait_seconds = float(captcha_wait_seconds)
+        self.captcha_poll_seconds = max(0.1, float(captcha_poll_seconds))
+        #: 확인 창을 기다리기 시작할 때 부를 콜백(인자: 기다리는 초). 화면·로그 안내용.
+        self.on_captcha = on_captcha
+        #: 확인 창을 기다리는 중인지, 기다려서 통과됐었는지(진단·보고용).
+        self.captcha_waiting = False
+        self.waited_for_captcha = False
+        self.captcha_passed = False
 
     # ------------------------------------------------------------ 열기
     @classmethod
-    def open_port(cls, port: int, timeout: float = 60.0, sleep=time.sleep) -> "RawCDPPage":
+    def open_port(
+        cls,
+        port: int,
+        timeout: float = 60.0,
+        sleep=time.sleep,
+        headless: bool = True,
+        captcha_wait_seconds: float = CAPTCHA_WAIT_SECONDS,
+        captcha_poll_seconds: float = CAPTCHA_POLL_SECONDS,
+        on_captcha=None,
+    ) -> "RawCDPPage":
         """``127.0.0.1:{port}`` 의 크롬 페이지 탭에 WebSocket 으로 붙는다."""
         target = page_target(port, timeout=min(max(timeout, 5.0), 20.0))
         ws_url = target.get("webSocketDebuggerUrl")
@@ -604,7 +661,16 @@ class RawCDPPage:
             raise RawCDPError("페이지 탭의 WebSocket 주소를 받지 못했습니다.")
         connection = CDPConnection(str(ws_url), timeout=timeout)
         connection.connect()
-        return cls(connection, port=port, timeout=timeout, sleep=sleep)
+        return cls(
+            connection,
+            port=port,
+            timeout=timeout,
+            sleep=sleep,
+            headless=headless,
+            captcha_wait_seconds=captcha_wait_seconds,
+            captcha_poll_seconds=captcha_poll_seconds,
+            on_captcha=on_captcha,
+        )
 
     # ------------------------------------------------------------ 기본 동작
     def _send(self, method: str, params: dict | None = None) -> dict:
@@ -750,8 +816,16 @@ class RawCDPPage:
 
         direct_url = str(fallback_url or spec.search_url(word))
 
+        # 이번 검색의 상태(폴백·확인 창 대기)를 새로 잡는다.
+        self.used_search_url_fallback = False
+        self.waited_for_captcha = False
+        self.captcha_passed = False
+
         self.navigate(spec.home)
         self._wait_ms(settle_ms)
+        # 홈에서 바로 확인 창이 뜨기도 한다 — 창이 보이면 사람이 풀 때까지 기다린다(아직 입력 전).
+        if not self.headless and self._needs_captcha_wait(self.outer_html(), spec):
+            self._wait_for_captcha_pass(spec)
 
         node_id = self.type_into_candidate(spec.selectors, word)
         if node_id:
@@ -768,6 +842,10 @@ class RawCDPPage:
             self._wait_ms(scroll_wait_ms)
 
         html = self.outer_html()
+        if self._needs_captcha_wait(html, spec):
+            # 확인 창이 떠 있으면 다시 이동하지 않고(풀던 창을 잃지 않게) 통과를 기다린다.
+            html = self._wait_for_captcha_pass(spec)
+            return html
         if node_id and not self._looks_like_results(html, spec):
             # Enter 로 결과가 열리지 않은 경우(자동완성·팝업 등) 한 번만 주소로 직접 확인한다.
             self.used_search_url_fallback = True
@@ -777,6 +855,8 @@ class RawCDPPage:
                 self.scroll()
                 self._wait_ms(scroll_wait_ms)
             html = self.outer_html()
+            if self._needs_captcha_wait(html, spec):
+                html = self._wait_for_captcha_pass(spec)
         return html
 
     def fetch(
@@ -787,12 +867,89 @@ class RawCDPPage:
         scroll_wait_ms: int = SCROLL_WAIT_MS,
     ) -> str:
         """주소로 바로 이동해 HTML 을 읽는다(검색어가 없는 일반 주소용)."""
+        self.waited_for_captcha = False
+        self.captcha_passed = False
         self.navigate(url)
         self._wait_ms(settle_ms)
+        spec = SITES.get(site_for_url(url) or "")
+        if not self.headless:
+            html = self.outer_html()
+            if self._needs_captcha_wait(html, spec):
+                # 확인 창은 스크롤로 건드리지 않고 사람이 풀 때까지 기다린다.
+                return self._wait_for_captcha_pass(spec)
         if scroll:
             self.scroll()
             self._wait_ms(scroll_wait_ms)
-        return self.outer_html()
+        html = self.outer_html()
+        if self._needs_captcha_wait(html, spec):
+            html = self._wait_for_captcha_pass(spec)
+        return html
+
+    # ------------------------------------------------------------ CAPTCHA 통과 대기
+    def _needs_captcha_wait(self, html: str, spec: SiteSpec | None = None) -> bool:
+        """확인 창이 떴는데 "창이 보이는 상태라 사람이 풀 수 있는" 상황인지.
+
+        - 창을 숨겼으면(headless) 풀 수 없으니 기다리지 않는다(곧바로 실패로 알린다).
+        - 검색 결과가 이미 떠 있으면 결과를 우선한다(본문에 'captcha' 글자가 섞인 오탐 방지).
+        - 네이버(쇼핑)만 대상으로 한다 — 쿠팡 차단 페이지는 core/coupang.py 가 따로 알린다.
+        """
+        if self.headless:
+            return False
+        if spec is not None:
+            if spec.key != "naver":
+                return False
+            if self._looks_like_results(html, spec):
+                return False
+        return looks_like_captcha(html)
+
+    def _wait_for_captcha_pass(self, spec: SiteSpec | None = None) -> str:
+        """창이 보이는 상태에서 사람이 확인 창을 풀 때까지 조금씩 다시 읽는다.
+
+        ``captcha_wait_seconds``(기본 45초) 동안 ``captcha_poll_seconds``(기본 2초) 간격으로 DOM 을
+        다시 읽어, 검색 결과 마커가 뜨거나 확인 창이 사라지면 **곧바로** 그 HTML 을 돌려준다.
+        시간이 다하면 마지막 HTML 을 돌려주고(부르는 쪽이 막힘으로 판단), 예외로 끝내지 않는다.
+        """
+        total = max(0.0, float(self.captcha_wait_seconds))
+        poll = max(0.1, float(self.captcha_poll_seconds))
+        tries = max(1, int(math.ceil(total / poll))) if total else 1
+        self.captcha_waiting = True
+        log.warning(
+            "네이버 '자동 접속 확인' 창이 떴습니다. %d초 동안 사용자가 풀기를 기다립니다.", int(total)
+        )
+        if self.on_captcha is not None:
+            try:
+                self.on_captcha(total)
+            except Exception:  # 안내 콜백이 실패해도 기다리기는 계속한다
+                pass
+
+        html = self.outer_html()
+        passed = not self._needs_captcha_wait(html, spec)
+        deadline = time.time() + total
+        for _ in range(tries):
+            if passed or time.time() >= deadline:
+                break
+            self._wait_ms(int(poll * 1000))
+            try:
+                html = self.outer_html()
+            except RawCDPError as exc:
+                # 창이 닫혔다 — 마지막 HTML 을 돌려주고 판단은 부르는 쪽에 맡긴다.
+                log.warning("확인 창을 기다리던 중 페이지를 읽지 못했습니다: %s", exc)
+                break
+            passed = not self._needs_captcha_wait(html, spec)
+        self.captcha_waiting = False
+
+        if passed:
+            self.waited_for_captcha = True
+            self.captcha_passed = True
+            log.info("네이버 확인 창을 통과했습니다.")
+            # 확인 창은 사라졌는데 결과가 아직 그려지기 전일 수 있어 잠깐 더 기다려 한 번 더 읽는다.
+            if spec is not None and not self._looks_like_results(html, spec):
+                self._wait_ms(1200)
+                try:
+                    html = self.outer_html()
+                except RawCDPError:
+                    pass
+        return html
 
     @staticmethod
     def _looks_like_results(html: str, spec: SiteSpec) -> bool:

@@ -305,7 +305,7 @@ def init_setting_state(settings: dict) -> None:
         "naver_display": int(naver.get("display") or 30),
         "cp_enabled": bool(settings["coupang"].get("enabled", True)),
         "cp_max": int(settings["coupang"].get("max_items") or 20),
-        "br_headless": not bool(browser.get("headless", True)),
+        "br_headless": not bool(browser.get("headless", False)),
         "br_real_chrome": bool(browser.get("real_chrome", True)),
         "br_warmup": bool(browser.get("warmup", True)),
         "br_timeout": int(float(browser.get("timeout_seconds", 45))),
@@ -351,6 +351,7 @@ def collect_settings_from_widgets(base: dict) -> dict:
             "timeout_seconds": int(st.session_state["br_timeout"]),
         }
     )
+    settings["browser"].pop("headless_migrated", None)  # '창 보이기로 바꿨다' 안내는 한 번만
     settings["alerts"]["telegram"].update(
         {
             "enabled": bool(st.session_state["tg_enabled"]),
@@ -1234,10 +1235,19 @@ with tab_settings:
         st.divider()
         st.markdown('<div class="ls-sub">🔐 브라우저·차단 회피</div>', unsafe_allow_html=True)
         st.checkbox(
-            "브라우저 창 보이기 (막힐 때 켜 보세요)",
+            "브라우저 창 보이기 (네이버 차단 방지 권장)",
             key="br_headless",
-            help="차단이 잦으면 켜 두면 실제 사람처럼 보여 성공률이 올라갑니다. 이 PC에 설치된 크롬을 자동화 표시 없이 띄웁니다(창이 잠깐 떠요).",
+            help=(
+                "켜 두면 이 PC에 설치된 크롬이 실제 창으로 뜨고(자동화 표시 없이), 네이버 쇼핑의 "
+                "'자동 접속 확인'이 떴을 때 45초 동안 창에서 한 번 눌러 통과할 수 있습니다. "
+                "끄면 창을 숨겨(헤드리스) 돌리는데, 네이버 쇼핑은 그 창을 거의 항상 CAPTCHA로 막습니다."
+            ),
         )
+        if bool((settings.get("browser") or {}).get("headless_migrated")):
+            st.caption(
+                "예전 설정에 저장돼 있던 '창 숨기기'를 '창 보이기'로 바꿔 두었습니다. "
+                "네이버 쇼핑의 자동 접속 확인을 피하려면 이대로 두는 것을 권합니다."
+            )
         st.checkbox(
             "설치된 크롬을 그대로 써서 접속 (권장)",
             key="br_real_chrome",

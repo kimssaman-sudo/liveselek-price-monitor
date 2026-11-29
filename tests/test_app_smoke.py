@@ -250,6 +250,10 @@ def test_settings_tab_holds_detailed_options(app_test):
     assert app_test.selectbox(key="pr_interval") is not None
     assert app_test.button(key="save_settings") is not None
     assert app_test.button(key="test_alert") is not None
+    # 네이버 CAPTCHA 방지를 위해 창 보이기가 기본으로 켜져 있고, 문구도 그 용도를 알려 준다
+    visible = app_test.checkbox(key="br_headless")
+    assert "네이버 차단 방지 권장" in visible.label
+    assert visible.value is True
 
 
 def test_settings_save_persists_values(app_test):

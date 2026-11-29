@@ -18,6 +18,41 @@ def test_settings_defaults_and_merge():
     assert merged["naver"]["mode"] == "auto"
 
 
+def test_browser_window_is_visible_by_default():
+    """네이버 쇼핑이 --headless=new 를 CAPTCHA 로 막으므로 기본값은 '창 보이기'(headless False)다."""
+    settings = storage.load_settings()
+    assert settings["browser"]["headless"] is False
+    assert settings["settings_version"] == storage.SETTINGS_VERSION
+
+
+def test_old_settings_with_headless_true_are_migrated_to_visible():
+    """예전에 저장된 '창 숨기기(headless: true)'는 한 번만 '창 보이기'로 바뀌고 파일에도 남는다."""
+    path = storage.paths.settings_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"browser": {"headless": True, "timeout_seconds": 60}}), encoding="utf-8")
+
+    settings = storage.load_settings()
+
+    assert settings["browser"]["headless"] is False
+    assert settings["browser"]["headless_migrated"] is True
+    assert settings["browser"]["timeout_seconds"] == 60          # 다른 값은 그대로
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["browser"]["headless"] is False
+    assert saved["settings_version"] == storage.SETTINGS_VERSION
+
+
+def test_user_choice_after_migration_is_kept():
+    """새 설정 번호가 저장된 뒤에는 사용자가 고른 '창 숨기기'를 다시 바꾸지 않는다."""
+    path = storage.paths.settings_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"settings_version": storage.SETTINGS_VERSION, "browser": {"headless": True}}),
+        encoding="utf-8",
+    )
+
+    assert storage.load_settings()["browser"]["headless"] is True
+
+
 def test_product_roundtrip_and_normalize():
     storage.save_products(
         [{"id": "p1", "name": "무선 청소기", "keyword": "무선청소기", "our_price": "39900",

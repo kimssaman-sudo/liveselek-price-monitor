@@ -68,6 +68,8 @@ class FakeCDP:
 
     ``focus_failures`` 에 든 nodeId 의 ``DOM.focus`` 는 실제 크롬처럼
     ``Element is not focusable`` 오류를 낸다. ``box_failures`` 는 getBoxModel 실패(숨은 요소).
+    ``html_sequence`` 를 주면 ``DOM.getOuterHTML`` 을 읽을 때마다 다음 HTML 로 바꾼다
+    (마지막 HTML 은 계속 반복). 확인 창이 떴다가 풀리는 흐름을 흉내낼 때 쓴다.
     """
 
     def __init__(
@@ -79,6 +81,7 @@ class FakeCDP:
         focus_failures=(),
         box_failures=(),
         insert_failures=0,
+        html_sequence=None,
     ):
         self.calls = []
         self.closed = False
@@ -96,7 +99,8 @@ class FakeCDP:
         self.insert_failures = int(insert_failures)
         if not results:
             self.html = "<html><body>" + ("결과 없음 " * 200) + "</body></html>"
-
+        #: 읽을 때마다 바뀌는 HTML 목록(없으면 html 그대로).
+        self.html_sequence = [str(item) for item in (html_sequence or [])]
     def send(self, method, params=None):
         self.calls.append((method, params))
         params = params or {}
@@ -118,6 +122,9 @@ class FakeCDP:
             self.insert_failures -= 1
             raise raw_cdp.CDPProtocolError("Input.insertText 실패: Element is not focusable")
         if method == "DOM.getOuterHTML":
+            if self.html_sequence:
+                # 마지막 항목은 계속 그대로 돌려준다(그 뒤로 바뀌지 않는 상황).
+                self.html = self.html_sequence.pop(0) if len(self.html_sequence) > 1 else self.html_sequence[0]
             return {"outerHTML": self.html}
         return {}
 
@@ -495,6 +502,100 @@ def test_search_retries_with_url_when_enter_produced_no_results():
     assert len(navigated) == 2
     assert navigated[1].startswith("https://www.coupang.com/np/search?q=")
     assert page.used_search_url_fallback is True
+
+
+CAPTCHA_HTML = (
+    "<html><head><title>네이버 쇼핑</title></head><body>"
+    "<h2>자동 접속 확인</h2><p>보안 확인을 위해 아래 버튼을 눌러 주세요.</p>"
+    + ("\n<div class='challenge'>" * 60)
+    + "</body></html>"
+)
+NAVER_HOME_HTML = "<html><body>" + ("네이버 쇼핑 홈 " * 60) + "</body></html>"
+NAVER_RESULTS_HTML = "<html><body><ul>" + ('<li><span class="productTitle">상품</span></li>' * 30) + "</ul></body></html>"
+
+
+def test_looks_like_captcha_markers():
+    assert raw_cdp.looks_like_captcha(CAPTCHA_HTML) is True
+    assert raw_cdp.looks_like_captcha("<html><body>자동접속확인</body></html>") is True
+    assert raw_cdp.looks_like_captcha("<html><body>Security CAPTCHA required</body></html>") is True
+    assert raw_cdp.looks_like_captcha(NAVER_RESULTS_HTML) is False
+
+
+def test_visible_window_waits_for_captcha_then_returns_results():
+    """창이 보이는 상태에서 네이버 확인 창이 뜨면 기다렸다가, 풀리면 바로 결과 HTML 을 돌려준다."""
+    cdp = FakeCDP(
+        input_node=42,
+        html_sequence=[NAVER_HOME_HTML, CAPTCHA_HTML, CAPTCHA_HTML, NAVER_RESULTS_HTML],
+    )
+    slept = []
+    page = raw_cdp.RawCDPPage(cdp, sleep=slept.append, headless=False)
+
+    html = page.search("naver", "청소기", settle_ms=0, submit_wait_ms=0, scroll_wait_ms=0)
+
+    assert "productTitle" in html
+    assert page.waited_for_captcha is True
+    assert page.captcha_passed is True
+    assert slept == [raw_cdp.CAPTCHA_POLL_SECONDS]        # 2초 간격으로 확인
+    # 확인 창이 떠 있는 동안 다시 이동해 풀던 창을 잃지 않는다
+    assert [params["url"] for params in cdp.params_for("Page.navigate")] == ["https://shopping.naver.com"]
+    assert page.used_search_url_fallback is False
+
+
+def test_hidden_window_does_not_wait_for_captcha():
+    """창을 숨긴(헤드리스) 상태에서는 풀 수 없으므로 기다리지 않는다."""
+    cdp = FakeCDP(html=CAPTCHA_HTML)
+    slept = []
+    page = raw_cdp.RawCDPPage(cdp, sleep=slept.append, headless=True)
+
+    html = page.search("naver", "청소기", settle_ms=0, submit_wait_ms=0, scroll_wait_ms=0)
+
+    assert "자동 접속 확인" in html
+    assert page.waited_for_captcha is False
+    assert slept == []
+
+
+def test_visible_window_gives_up_after_wait_budget():
+    """사람이 풀지 않으면 45초(2초 간격)만 기다리고 마지막 HTML 을 돌려준다(예외로 끝내지 않음)."""
+    cdp = FakeCDP(html=CAPTCHA_HTML, html_sequence=[NAVER_HOME_HTML, CAPTCHA_HTML])
+    slept = []
+    page = raw_cdp.RawCDPPage(
+        cdp,
+        sleep=slept.append,
+        headless=False,
+        captcha_wait_seconds=raw_cdp.CAPTCHA_WAIT_SECONDS,
+        captcha_poll_seconds=raw_cdp.CAPTCHA_POLL_SECONDS,
+    )
+
+    html = page.search("naver", "청소기", settle_ms=0, submit_wait_ms=0, scroll_wait_ms=0)
+
+    assert "자동 접속 확인" in html
+    assert page.waited_for_captcha is False
+    assert page.captcha_passed is False
+    assert len(slept) == 23                                  # 45초 / 2초
+    assert set(slept) == {raw_cdp.CAPTCHA_POLL_SECONDS}
+
+
+def test_captcha_wait_calls_on_captcha_callback_once():
+    cdp = FakeCDP(html_sequence=[CAPTCHA_HTML, NAVER_RESULTS_HTML])
+    told = []
+    page = raw_cdp.RawCDPPage(cdp, sleep=lambda _s: None, headless=False, on_captcha=told.append)
+
+    html = page._wait_for_captcha_pass(raw_cdp.SITES["naver"])
+
+    assert "productTitle" in html
+    assert told == [raw_cdp.CAPTCHA_WAIT_SECONDS]
+
+
+def test_coupang_page_does_not_wait_for_captcha_marker():
+    """쿠팡은 차단 페이지를 core/coupang.py 가 따로 알리므로 여기서 45초를 기다리지 않는다."""
+    cdp = FakeCDP(html=CAPTCHA_HTML)
+    slept = []
+    page = raw_cdp.RawCDPPage(cdp, sleep=slept.append, headless=False)
+
+    page.search("coupang", "청소기", settle_ms=0, submit_wait_ms=0, scroll_wait_ms=0)
+
+    assert page.waited_for_captcha is False
+    assert slept == []
 
 
 def test_navigate_enables_page_only_once():

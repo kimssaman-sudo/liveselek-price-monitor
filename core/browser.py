@@ -390,9 +390,13 @@ class RawChromeSession:
             pass
 
 
-def connect_raw_page(port: int, timeout: float = 60.0):
-    """순수 CDP 로 페이지 탭에 붙는다(테스트에서 바꿔 끼우는 지점)."""
-    return raw_cdp.RawCDPPage.open_port(port, timeout=timeout)
+def connect_raw_page(port: int, timeout: float = 60.0, headless: bool = True, on_captcha=None):
+    """순수 CDP 로 페이지 탭에 붙는다(테스트에서 바꿔 끼우는 지점).
+
+    ``headless`` 는 창을 숨겼는지다. 숨긴 창에서는 네이버 확인 창을 풀 수 없으므로
+    ``False``(창 보이기)일 때만 사람이 풀기를 기다린다.
+    """
+    return raw_cdp.RawCDPPage.open_port(port, timeout=timeout, headless=headless, on_captcha=on_captcha)
 
 
 def start_raw_chrome(
@@ -401,6 +405,7 @@ def start_raw_chrome(
     chrome_path: str | None = None,
     start_timeout: float = 20.0,
     extra_args: tuple[str, ...] | list[str] = (),
+    on_captcha=None,
 ) -> RawChromeSession:
     """설치된 크롬을 띄우고 Playwright 없이 순수 CDP 로만 붙는다.
 
@@ -415,7 +420,7 @@ def start_raw_chrome(
         executable, profile_dir, headless=headless, start_timeout=start_timeout, extra_args=extra_args
     )
     try:
-        page = connect_raw_page(port)
+        page = connect_raw_page(port, headless=headless, on_captcha=on_captcha)
     except Exception as exc:
         _stop_process(proc)
         raise ChromeStartError(f"크롬에 연결하지 못했습니다: {exc}") from exc
@@ -450,6 +455,7 @@ class PageFetcher:
         warmup: bool = True,
         chrome_path: str | None = None,
         start_timeout: float = 20.0,
+        on_captcha=None,
     ):
         self.headless = bool(headless)
         self.timeout_ms = int(timeout_ms)
@@ -463,6 +469,8 @@ class PageFetcher:
         self.warmup = bool(warmup)
         self.chrome_path = str(chrome_path) if chrome_path else None
         self.start_timeout = float(start_timeout)
+        #: 네이버 확인 창이 떴을 때 부를 안내 콜백(인자: 기다리는 초). 화면·로그용.
+        self.on_captcha = on_captcha
         self._pw = None
         self._browser = None
         self._context = None
@@ -472,6 +480,8 @@ class PageFetcher:
         self._raw: RawChromeSession | None = None
         self._warmed: set[str] = set()
         self.launch_note = ""
+        #: 네이버 '자동 접속 확인'을 창에서 직접 풀고 결과를 읽었을 때 한 줄 안내(점검 기록용).
+        self.captcha_note = ""
 
     # ------------------------------------------------------------ 수명 관리
     def __enter__(self) -> "PageFetcher":
@@ -509,6 +519,7 @@ class PageFetcher:
                     headless=self.headless,
                     chrome_path=self.chrome_path,
                     start_timeout=self.start_timeout,
+                    on_captcha=self.on_captcha,
                 )
             except ChromeStartError as exc:
                 if exc.locked:  # 다른 창이 같은 프로필을 쓰는 중 — 브라우저를 바꿔도 같다
@@ -686,6 +697,7 @@ class PageFetcher:
             except raw_cdp.RawCDPError as exc:
                 raise BrowserError(f"페이지를 열지 못했습니다: {exc}") from exc
             self._warmed.add(raw_cdp.SITES[key].home)
+            self._note_captcha()
             self._guard_raw_content(content)
             return content
 
@@ -788,8 +800,17 @@ class PageFetcher:
                 content = raw.fetch(url, settle_ms=max(int(settle_ms or 0), 1500), scroll=scroll)
         except raw_cdp.RawCDPError as exc:
             raise BrowserError(f"페이지를 열지 못했습니다: {exc}") from exc
+        self._note_captcha()
         self._guard_raw_content(content)
         return content
+
+    def _note_captcha(self) -> None:
+        """방금 읽은 페이지에서 네이버 확인 창을 직접 통과했으면 안내 문구를 남긴다."""
+        page = getattr(self._raw, "page", None)
+        if page is not None and getattr(page, "captcha_passed", False):
+            self.captcha_note = "네이버 '자동 접속 확인'을 창에서 직접 통과한 뒤 결과를 읽었습니다."
+        else:
+            self.captcha_note = ""
 
     @staticmethod
     def _guard_raw_content(content: str) -> None:

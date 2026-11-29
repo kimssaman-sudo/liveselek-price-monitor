@@ -257,10 +257,11 @@ def fake_raw_page(monkeypatch):
 
     def _install(page=None, connect_error=None):
         page = page if page is not None else FakeRawPage()
-        calls: dict = {"ports": []}
+        calls: dict = {"ports": [], "kwargs": []}
 
-        def fake_connect(port, timeout=60.0):
+        def fake_connect(port, timeout=60.0, **kwargs):
             calls["ports"].append(port)
+            calls["kwargs"].append(kwargs)
             if connect_error:
                 raise connect_error
             return page
@@ -367,6 +368,46 @@ def test_start_prefers_real_chrome_over_playwright(fake_playwright, fake_raw_pag
     assert fetcher._raw is not None
     assert fetcher._raw.page is page
     assert fetcher._page is None                            # Playwright 페이지가 없다
+    fetcher.close()
+
+
+def test_start_raw_chrome_tells_page_whether_window_is_visible(fake_raw_page, fake_cdp_launch):
+    """확인 창(CAPTCHA)을 풀 수 있는지는 창이 보이는지에 달렸으므로 페이지에 그대로 넘긴다."""
+    calls = fake_raw_page()
+    cdp = fake_cdp_launch()
+
+    fetcher = browser.PageFetcher(headless=False)
+    fetcher.start()
+
+    assert calls["kwargs"][0]["headless"] is False
+    assert "--headless=new" not in cdp["args"]          # 실제 창으로 뜬다
+    fetcher.close()
+
+    calls = fake_raw_page()
+    cdp = fake_cdp_launch()
+    fetcher = browser.PageFetcher(headless=True)
+    fetcher.start()
+
+    assert calls["kwargs"][0]["headless"] is True
+    assert "--headless=new" in cdp["args"]
+    fetcher.close()
+
+
+def test_search_html_reports_captcha_pass_in_note(fake_raw_page, fake_cdp_launch):
+    """확인 창을 직접 통과한 경우 점검 기록에 남길 한 줄을 채운다."""
+    page = FakeRawPage()
+    fake_raw_page(page=page)
+    fake_cdp_launch()
+    fetcher = browser.PageFetcher(headless=False)
+    fetcher.start()
+
+    page.captcha_passed = True
+    fetcher.search_html("naver", "청소기", settle_ms=0, scroll=False)
+    assert "자동 접속 확인" in fetcher.captcha_note
+
+    page.captcha_passed = False
+    fetcher.search_html("naver", "청소기", settle_ms=0, scroll=False)
+    assert fetcher.captcha_note == ""
     fetcher.close()
 
 

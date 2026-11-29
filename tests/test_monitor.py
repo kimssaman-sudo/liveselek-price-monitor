@@ -474,3 +474,55 @@ def test_scheduler_tick_respects_auto_switch(monkeypatch, armed_settings):
     storage.save_settings(settings)
     runner.tick()
     assert called["n"] == 1
+
+
+# ---------------------------------------------------------------- 창 보이기·CAPTCHA 대기
+def test_run_context_opens_visible_window_from_default_settings(monkeypatch):
+    """설정 기본값이 '창 보이기'라 네이버 CAPTCHA 를 창에서 풀 수 있다."""
+    from core import browser as browser_module
+
+    created = {}
+
+    class FakeFetcher:
+        def __init__(self, **kwargs):
+            created.update(kwargs)
+            self.captcha_note = ""
+
+        def start(self):
+            created["started"] = True
+
+        def close(self):
+            created["closed"] = True
+
+    monkeypatch.setattr(browser_module, "PageFetcher", FakeFetcher)
+    settings = storage.load_settings()
+    ctx = monitor.RunContext(settings)
+
+    assert isinstance(ctx.browser(), FakeFetcher)
+    assert created["headless"] is False
+    assert created["started"] is True
+    ctx.close()
+    assert created["closed"] is True
+
+
+def test_naver_check_message_mentions_captcha_pass(monkeypatch):
+    """네이버 확인 창을 직접 통과했으면 점검 결과 메시지에도 그 사실이 남는다."""
+
+    class FakeFetcher:
+        captcha_note = ""
+
+    fetcher = FakeFetcher()
+
+    def fake_search(keyword, f, limit=30):
+        f.captcha_note = "네이버 '자동 접속 확인'을 창에서 직접 통과한 뒤 결과를 읽었습니다."
+        return naver_items()
+
+    monkeypatch.setattr(monitor.naver_shopping, "search", fake_search)
+    settings = storage.load_settings()
+    settings["naver"]["mode"] = "page"
+    ctx = monitor.RunContext(settings, fetcher=fetcher)
+
+    items, info = monitor._collect_naver(make_product(), settings, ctx)
+
+    assert len(items) == len(naver_items())
+    assert "자동 접속 확인" in info["message"]

@@ -92,8 +92,11 @@ def detect_block(html: str) -> str | None:
         return LOGIN_REQUIRED_MESSAGE
     if "접근이 제한" in head or "비정상적인 접근" in head:
         return "네이버 쇼핑이 접속을 제한했습니다(접근 제한 안내). 잠시 뒤 다시 시도해 주세요."
-    if "captcha" in lowered or "자동입력 방지" in head:
-        return "네이버 쇼핑이 자동 접속 확인(CAPTCHA)을 요구했습니다. '브라우저 창 보이기'를 켜고 다시 시도해 주세요."
+    if "captcha" in lowered or "자동입력 방지" in head or "자동 접속 확인" in head[:5000]:
+        return (
+            "네이버 쇼핑이 자동 접속 확인(CAPTCHA)을 요구했습니다. 열린 크롬 창에서 확인을 한 번 풀어 주세요"
+            "(설정의 '브라우저 창 보이기'가 꺼져 있으면 먼저 켜 주세요)."
+        )
     return None
 
 
