@@ -180,3 +180,240 @@ def test_login_window_button_reports_failure(app_test, monkeypatch):
     assert not app_test.exception
     errors = [str(item.value) for item in app_test.error]
     assert any("이미 같은 프로필" in text for text in errors)
+
+
+# ---------------------------------------------------------------- 새 화면 구조
+def _seed_products(*products):
+    from core import storage
+
+    base = {
+        "keyword": "",
+        "exclude_keywords": "",
+        "min_price_enabled": True,
+        "min_price_ratio": 40,
+        "compare_mode": "le",
+        "shipping_filter": "all",
+        "interval_minutes": 60,
+        "enabled": True,
+        "memo": "",
+    }
+    rows = []
+    for row in products:
+        merged = dict(base)
+        merged.update(row)
+        merged.setdefault("id", row["name"])
+        merged.setdefault("created_at", storage.iso())
+        rows.append(merged)
+    storage.save_products(rows)
+    return rows
+
+
+def test_top_area_has_kpi_and_check_button(app_test):
+    app_test.run()
+    assert not app_test.exception
+    markdown = " ".join(str(item.value) for item in app_test.markdown)
+    for label in ("등록 상품", "최저가 포착", "마지막 점검", "자동 감시"):
+        assert label in markdown
+    assert app_test.button(key="check_all").label == "🔍 지금 바로 전체 점검"
+    assert any("새 공구 상품 등록" in str(exp.label) for exp in app_test.expander)
+
+
+def test_sidebar_keeps_only_core_controls(app_test):
+    app_test.run()
+    assert not app_test.exception
+    sidebar = app_test.sidebar
+    assert len(sidebar.text_input) == 0
+    assert len(sidebar.checkbox) == 0
+    assert len(sidebar.radio) == 0
+    assert len(sidebar.selectbox) == 0
+    assert len(sidebar.slider) == 0
+    labels = [str(button.label) for button in sidebar.button]
+    assert any("로그인 창 열기" in label for label in labels)
+    assert any("업데이트 받기" in label for label in labels)
+
+
+def test_sidebar_shows_auto_status(app_test):
+    app_test.run()
+    assert not app_test.exception
+    text = " ".join(str(item.value) for item in app_test.sidebar.markdown)
+    assert "자동 감시" in text
+    assert "ON" in text
+
+
+def test_settings_tab_holds_detailed_options(app_test):
+    app_test.run()
+    assert not app_test.exception
+    assert app_test.radio(key="naver_mode") is not None
+    assert app_test.toggle(key="tg_enabled") is not None
+    assert app_test.toggle(key="em_enabled") is not None
+    assert app_test.toggle(key="auto_on") is not None
+    assert app_test.selectbox(key="pr_interval") is not None
+    assert app_test.button(key="save_settings") is not None
+    assert app_test.button(key="test_alert") is not None
+
+
+def test_settings_save_persists_values(app_test):
+    from core import storage
+
+    app_test.run()
+    app_test.toggle(key="tg_enabled").set_value(True).run()
+    app_test.text_input(key="tg_token").set_value("123456:ABC-DEF").run()
+    app_test.text_input(key="tg_chat").set_value("98765").run()
+    app_test.selectbox(key="pr_interval").set_value("30분마다").run()
+    app_test.button(key="save_settings").click().run()
+
+    assert not app_test.exception
+    saved = storage.load_settings()
+    assert saved["alerts"]["telegram"]["enabled"] is True
+    assert saved["alerts"]["telegram"]["bot_token"] == "123456:ABC-DEF"
+    assert saved["alerts"]["telegram"]["chat_id"] == "98765"
+    assert saved["products"]["default_interval_minutes"] == 30
+    assert any("설정을 저장했습니다" in str(item.value) for item in app_test.success)
+
+
+def test_quick_add_registers_product(app_test):
+    from core import storage
+
+    app_test.run()
+    # 폼 안의 값은 [등록]을 누를 때 함께 넘어가므로 중간에 run() 하지 않는다.
+    app_test.text_input(key="q_name").set_value("테스트 공구 상품")
+    app_test.number_input(key="q_price").set_value(19900)
+    app_test.selectbox(key="q_compare").set_value("lt")
+    app_test.selectbox(key="q_shipping").set_value("free")
+    submits = [button for button in app_test.button if str(button.label) == "등록"]
+    assert submits, "빠른 등록 단추를 찾지 못했습니다."
+    submits[0].click().run()
+
+    assert not app_test.exception
+    products = storage.load_products()
+    assert len(products) == 1
+    assert products[0]["name"] == "테스트 공구 상품"
+    assert products[0]["our_price"] == 19900
+    assert products[0]["compare_mode"] == "lt"
+    assert products[0]["shipping_filter"] == "free"
+    assert products[0]["enabled"] is True
+    assert any("등록했습니다" in str(item.value) for item in app_test.success)
+
+
+def test_quick_add_requires_name(app_test):
+    from core import storage
+
+    app_test.run()
+    submits = [button for button in app_test.button if str(button.label) == "등록"]
+    submits[0].click().run()
+    assert not app_test.exception
+    errors = [str(item.value) for item in app_test.error]
+    assert any("상품 이름" in text for text in errors)
+    assert storage.load_products() == []
+
+
+def test_check_all_runs_monitor_and_reports(app_test, monkeypatch):
+    from core import monitor
+
+    _seed_products({"name": "무선 청소기", "our_price": 39900})
+    calls = {}
+
+    def fake_run_check(product_ids=None, settings=None, fetcher=None, sleeper=None):
+        calls["product_ids"] = product_ids
+        return {
+            "busy": False,
+            "results": [{"product_name": "무선 청소기", "alert": {"message": "알림 발송 완료"}}],
+            "message": "1개 상품 점검 완료",
+        }
+
+    monkeypatch.setattr(monitor, "run_check", fake_run_check)
+    app_test.run()
+    app_test.button(key="check_all").click().run()
+
+    assert not app_test.exception
+    assert calls["product_ids"] is None
+    messages = [str(item.value) for item in app_test.success]
+    assert any("1개 상품 점검 완료" in text for text in messages)
+
+
+def test_results_tab_filter_and_cards(app_test):
+    from core import storage
+
+    _seed_products(
+        {"name": "무선 청소기", "our_price": 39900},
+        {"name": "한우 세트", "our_price": 45000},
+    )
+    storage.set_latest(
+        "무선 청소기",
+        {
+            "product_name": "무선 청소기",
+            "our_price": 39900,
+            "checked_at": storage.iso(),
+            "status": "정상",
+            "sources": {},
+            "stats": {"total": 2, "kept": 1},
+            "items": [],
+            "hits": [{"mall": "11번가", "title": "무선 청소기", "price": 32800, "shipping_fee": 0,
+                      "total_price": 32800, "shipping_type": "무료배송", "link": "https://a"}],
+            "lowest_price": 32800,
+            "lowest_mall": "11번가",
+            "alert": {"message": "알림 발송 완료"},
+        },
+    )
+    app_test.run()
+
+    assert not app_test.exception
+    assert app_test.radio(key="res_filter") is not None
+    markdown = " ".join(str(item.value) for item in app_test.markdown)
+    assert "특가 포착" in markdown
+    assert "아직 점검 전" in markdown  # 결과가 없는 상품은 미점검으로 표시
+
+    app_test.radio(key="res_filter").set_value("⚠️ 오류만").run()
+    assert not app_test.exception
+    infos = [str(item.value) for item in app_test.info]
+    assert any("오류로 끝난 점검이 없습니다" in text for text in infos)
+
+    app_test.radio(key="res_filter").set_value("🚨 특가만").run()
+    assert not app_test.exception
+    infos = [str(item.value) for item in app_test.info]
+    assert not any("오류로 끝난 점검이 없습니다" in text for text in infos)
+
+
+def test_products_tab_toggle_and_single_check(app_test, monkeypatch):
+    from core import monitor, storage
+
+    _seed_products({"id": "p1", "name": "무선 청소기", "our_price": 39900})
+    app_test.run()
+    toggle = app_test.toggle(key="en_p1_1")
+    toggle.set_value(False).run()
+
+    assert not app_test.exception
+    assert storage.find_product("p1")["enabled"] is False
+    assert any("감시를 껐습니다" in str(item.value) for item in app_test.success)
+
+    calls = {}
+    monkeypatch.setattr(
+        monitor,
+        "run_check",
+        lambda product_ids=None, settings=None, fetcher=None, sleeper=None: calls.update(pid=product_ids)
+        or {"busy": False, "results": [], "message": "1개 상품 점검 완료"},
+    )
+    storage.upsert_product({**storage.find_product("p1"), "enabled": True})
+    app_test.run()
+    app_test.button(key="check_p1").click().run()
+    assert calls.get("pid") == ["p1"]
+
+
+def test_history_tab_has_filters_and_csv(app_test):
+    from core import storage
+
+    storage.append_history(
+        [
+            {"time": storage.iso(), "product": "무선 청소기", "status": "정상", "naver": "12건",
+             "coupang": "8건", "lowest_price": 32800, "lowest_product_price": 32800,
+             "lowest_shipping_fee": 0, "lowest_shipping_type": "무료배송", "lowest_mall": "11번가",
+             "hits": 2, "alert": "알림 발송 완료", "note": ""}
+        ]
+    )
+    app_test.run()
+
+    assert not app_test.exception
+    assert app_test.selectbox(key="hist_period") is not None
+    assert app_test.selectbox(key="hist_product") is not None
+    assert app_test.selectbox(key="hist_status") is not None
+    assert len(app_test.dataframe) >= 1

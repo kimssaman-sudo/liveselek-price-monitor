@@ -62,6 +62,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         },
     },
     "schedule": {"auto_enabled": True},
+    #: 새 상품을 등록할 때 미리 채워 두는 기본값(상품마다 [감시 상품] 탭에서 바꿀 수 있음).
+    "products": {
+        "default_interval_minutes": 60,
+        "default_min_price_enabled": True,
+        "default_min_price_ratio": 40,
+    },
     "ui": {"refresh_seconds": 20},
 }
 
@@ -279,12 +285,15 @@ def _csv_cell(key: str, record: dict):
     return value
 
 
-def history_csv_text() -> str:
-    """엑셀에서 바로 열 수 있는 CSV 문자열(한글 깨짐 방지용 BOM 포함)."""
+def history_csv_text(records: list[dict] | None = None) -> str:
+    """엑셀에서 바로 열 수 있는 CSV 문자열(한글 깨짐 방지용 BOM 포함).
+
+    records 를 주면 그 목록만(화면에서 거른 이력만) 내보낸다.
+    """
     buffer = io.StringIO()
     writer = csv.writer(buffer)
     writer.writerow([label for _, label in HISTORY_COLUMNS])
-    for record in load_history():
+    for record in (load_history() if records is None else records):
         writer.writerow([_csv_cell(key, record) for key, _ in HISTORY_COLUMNS])
     return "\ufeff" + buffer.getvalue()
 

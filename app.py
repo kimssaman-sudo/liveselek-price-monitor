@@ -1,13 +1,20 @@
 """리브셀렉 공구 최저가 감시 — 화면(Streamlit).
 
 실행: 2_프로그램실행.bat (내부적으로 streamlit run app.py)
+
+화면 구성
+- 왼쪽(사이드바): 브랜드·현재 상태·로그인 창·업데이트만 아주 짧게
+- 맨 위: 한 줄 요약(KPI) 카드 + [지금 바로 전체 점검] + [새 공구 상품 등록]
+- 탭: 점검 결과 / 감시 상품 / 점검 이력 / 설정 / 도움말
 """
 
 from __future__ import annotations
 
+import html
 import os
 import sys
 import uuid
+from datetime import timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -29,7 +36,7 @@ from core import (  # noqa: E402
 
 st.set_page_config(
     page_title="리브셀렉 공구 최저가 감시",
-    page_icon="🔎",
+    page_icon="🛍️",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -43,12 +50,110 @@ INTERVAL_OPTIONS = {
 }
 INTERVAL_LABELS = {v: k for k, v in INTERVAL_OPTIONS.items()}
 
+RESULT_FILTERS = ["전체", "🚨 특가만", "⚠️ 오류만"]
+PERIOD_FILTERS = ["전체 기간", "오늘", "최근 7일", "최근 30일"]
 
+# 새 상품 빠른 등록 칸의 초기값(성공적으로 등록한 뒤 되돌릴 때도 쓴다).
+QUICK_DEFAULTS = {
+    "q_name": "",
+    "q_price": 0,
+    "q_compare": filters.COMPARE_LE,
+    "q_shipping": filters.SHIPPING_ALL,
+}
+
+CSS = """
+<style>
+:root{
+  --ls-ink:#1f2328; --ls-muted:#6b7280; --ls-line:#e6e8ec;
+  --ls-soft:#f8fafc; --ls-red:#dc2626; --ls-amber:#b45309; --ls-green:#15803d;
+}
+[data-testid="stMainBlockContainer"]{padding-top:1.6rem; padding-bottom:3rem; max-width:1180px;}
+header[data-testid="stHeader"]{background:transparent; height:auto;}
+[data-testid="stToolbar"], [data-testid="stDecoration"], [data-testid="stStatusWidget"],
+#MainMenu, footer{display:none !important;}
+.stApp{background:#f7f8fa;}
+[data-testid="stSidebar"]{background:#fff; border-right:1px solid var(--ls-line);}
+[data-testid="stSidebar"]{min-width:272px; max-width:272px;}
+[data-testid="stSidebar"] [data-testid="stVerticalBlock"]{gap:.5rem;}
+[data-testid="stSidebar"] .stButton>button{width:100%;}
+[data-testid="stVerticalBlock"]{gap:.7rem;}
+/* Streamlit 이 markdown 컨테이너에 걸어 두는 -16px 음수 여백이 카드·박스를 다음 요소가 덮게 만든다. */
+div[data-testid="stMarkdownContainer"]{margin-bottom:0 !important;}
+div[data-testid="stMarkdownContainer"] p{margin-bottom:.35rem;}
+div[data-testid="stMarkdownContainer"] p:last-child{margin-bottom:0;}
+#MainMenu, footer{visibility:hidden;}
+.ls-brand{font-size:1.06rem; font-weight:800; letter-spacing:-.01em; color:var(--ls-ink);}
+.ls-brand-sub{font-size:.76rem; color:var(--ls-muted); line-height:1.5; margin-top:2px;}
+.ls-side-status{border:1px solid var(--ls-line); border-radius:12px; padding:10px 12px;
+  background:#fff; font-size:.82rem; line-height:1.55; color:var(--ls-ink);}
+.ls-side-status b{font-weight:700;}
+.ls-dot{display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; vertical-align:1px;}
+.ls-dot.on{background:#16a34a;} .ls-dot.off{background:#9ca3af;}
+.ls-muted{color:var(--ls-muted); font-size:.76rem;}
+
+.ls-page-title{font-size:1.52rem; font-weight:800; letter-spacing:-.02em; color:var(--ls-ink); line-height:1.25;}
+.ls-page-sub{font-size:.84rem; color:var(--ls-muted); margin-top:2px;}
+.ls-section-title{font-size:1.02rem; font-weight:700; color:var(--ls-ink); margin:2px 0 0;}
+.ls-sub{font-size:.93rem; font-weight:750; color:var(--ls-ink); margin:4px 0 8px; letter-spacing:-.01em;}
+
+.ls-kpi{background:#fff; border:1px solid var(--ls-line); border-radius:14px; padding:12px 14px;
+  box-shadow:0 1px 2px rgba(16,24,40,.04); height:100%; margin-bottom:2px;}
+.ls-kpi.alarm{border-color:#fecaca; background:linear-gradient(180deg,#fff,#fff7f7);}
+.ls-kpi-label{font-size:.75rem; color:var(--ls-muted); font-weight:600; letter-spacing:.01em;}
+.ls-kpi-value{font-size:1.42rem; font-weight:800; color:var(--ls-ink); line-height:1.3; margin-top:2px;}
+.ls-kpi-value.small{font-size:1.12rem;}
+.ls-kpi-value.hot{color:var(--ls-red);}
+.ls-kpi-value.on{color:var(--ls-green);}
+.ls-kpi-value.off{color:var(--ls-muted);}
+.ls-kpi-sub{font-size:.73rem; color:var(--ls-muted); margin-top:1px;}
+
+.ls-badge{display:inline-block; padding:2px 10px; border-radius:999px; font-size:.75rem;
+  font-weight:700; border:1px solid transparent; white-space:nowrap; line-height:1.6;}
+.ls-badge.red{background:#fef2f2; color:#b91c1c; border-color:#fecaca;}
+.ls-badge.amber{background:#fffbeb; color:#b45309; border-color:#fde68a;}
+.ls-badge.green{background:#f0fdf4; color:#15803d; border-color:#bbf7d0;}
+.ls-badge.gray{background:#f3f4f6; color:#4b5563; border-color:#e5e7eb;}
+.ls-badge.blue{background:#eff6ff; color:#1d4ed8; border-color:#bfdbfe;}
+
+.ls-prod{border:1px solid var(--ls-line); border-left:4px solid #cbd5e1; border-radius:14px;
+  padding:13px 16px; background:#fff; box-shadow:0 1px 2px rgba(16,24,40,.04); margin-bottom:4px;}
+.ls-prod.hit{border-left-color:var(--ls-red); background:linear-gradient(180deg,#fff,#fff8f8);}
+.ls-prod.warn{border-left-color:#f59e0b;}
+.ls-prod.ok{border-left-color:#22c55e;}
+.ls-prod.off{border-left-color:#d1d5db; background:#fbfbfc;}
+.ls-prod-head{display:flex; justify-content:space-between; align-items:flex-start; gap:10px; flex-wrap:wrap;}
+.ls-prod-name{font-size:1.0rem; font-weight:750; color:var(--ls-ink);}
+.ls-prod-sub{font-size:.76rem; color:var(--ls-muted); margin-top:2px;}
+.ls-metrics{display:flex; gap:22px; flex-wrap:wrap; margin-top:10px;}
+.ls-metrics>div{font-size:.73rem; color:var(--ls-muted); line-height:1.45;}
+.ls-metrics b{display:block; font-size:.98rem; font-weight:750; color:var(--ls-ink);}
+.ls-metrics b.hot{color:var(--ls-red);}
+.ls-foot{font-size:.73rem; color:var(--ls-muted); margin:6px 0 2px; line-height:1.55; display:block;}
+
+.stTabs [data-baseweb="tab-list"]{gap:2px; border-bottom:1px solid var(--ls-line);}
+.stTabs [data-baseweb="tab"]{padding:8px 14px; border-radius:10px 10px 0 0; font-weight:650;}
+.stTabs [aria-selected="true"]{background:var(--ls-soft);}
+[data-testid="stDataFrame"]{border:1px solid var(--ls-line); border-radius:12px; overflow:hidden;}
+div[data-testid="stExpander"]{border:1px solid var(--ls-line); border-radius:12px; background:#fff;}
+.stButton>button{border-radius:10px; font-weight:600;}
+div[data-testid="stMetric"]{background:#fff; border:1px solid var(--ls-line); border-radius:12px; padding:8px 12px;}
+</style>
+"""
+
+# 라이트 카드 스타일(짧은 사이드바·KPI 카드·배지·상품 카드)
+st.markdown(CSS, unsafe_allow_html=True)
+
+
+# ---------------------------------------------------------------- 작은 도구
 def won(value) -> str:
     try:
         return f"{int(value):,}원"
     except (TypeError, ValueError):
         return "-"
+
+
+def esc(value) -> str:
+    return html.escape(str(value if value is not None else ""))
 
 
 def flash(message: str, kind: str = "success") -> None:
@@ -59,6 +164,81 @@ def show_flash() -> None:
     for kind, message in st.session_state.get("flash", []):
         getattr(st, kind, st.info)(message)
     st.session_state["flash"] = []
+
+
+def when_text(value, fallback: str = "-") -> str:
+    """'2026-11-29T17:42:11+09:00' → '11-29 17:42'"""
+    text = str(value or "").replace("T", " ")
+    if len(text) >= 16:
+        return text[5:16]
+    return text or fallback
+
+
+def badge(label: str, kind: str = "gray") -> str:
+    return f'<span class="ls-badge {kind}">{esc(label)}</span>'
+
+
+def kpi_card(label: str, value: str, sub: str = "", tone: str = "", small: bool = False) -> str:
+    value_class = "ls-kpi-value" + (" small" if small else "") + (f" {tone}" if tone else "")
+    sub_html = f'<div class="ls-kpi-sub">{esc(sub)}</div>' if sub else ""
+    return (
+        f'<div class="ls-kpi{" alarm" if tone == "hot" else ""}">'
+        f'<div class="ls-kpi-label">{esc(label)}</div>'
+        f'<div class="{value_class}">{esc(value)}</div>'
+        f"{sub_html}</div>"
+    )
+
+
+def product_card(
+    name: str,
+    sub_html: str,
+    badge_html: str,
+    tone: str,
+    metrics: list[tuple[str, str, bool]],
+) -> str:
+    metric_html = "".join(
+        f'<div>{esc(label)}<b class="{"hot" if hot else ""}">{esc(value)}</b></div>'
+        for label, value, hot in metrics
+    )
+    return (
+        f'<div class="ls-prod {tone}">'
+        f'<div class="ls-prod-head"><div><div class="ls-prod-name">{esc(name)}</div>'
+        f'<div class="ls-prod-sub">{esc(sub_html)}</div></div>{badge_html}</div>'
+        f'<div class="ls-metrics">{metric_html}</div></div>'
+    )
+
+
+def result_badge(product: dict, result: dict | None) -> tuple[str, str, str]:
+    """(배지 HTML, 카드 색조, 상태 이름)"""
+    if not result:
+        return badge("아직 점검 전", "gray"), "off", "none"
+    hits = len(result.get("hits") or [])
+    status = str(result.get("status") or "")
+    if hits:
+        return badge(f"🚨 특가 포착 {hits}건", "red"), "hit", "hit"
+    if status == "정상":
+        return badge("✅ 정상", "green"), "ok", "ok"
+    if status in ("오류", "일부 오류"):
+        return badge("⚠️ 확인 필요", "amber"), "warn", "error"
+    return badge(status or "—", "amber"), "warn", "error"
+
+
+def next_check_summary(products: list[dict], auto_on: bool) -> str:
+    if not auto_on:
+        return "자동 감시 OFF"
+    times = []
+    for product in products:
+        if not product.get("enabled", True):
+            continue
+        when = monitor.next_check_time(product)
+        if when:
+            times.append(when)
+    if not times:
+        return "자동 감시 대기 중 (주기 없음)"
+    soonest = min(times)
+    if soonest <= storage.now_kst():
+        return "곧 점검합니다"
+    return soonest.strftime("%m-%d %H:%M") + " 예정"
 
 
 # ---------------------------------------------------------------- 자동 점검기
@@ -82,6 +262,7 @@ def init_setting_state(settings: dict) -> None:
     telegram = alerts["telegram"]
     email = alerts["email"]
     browser = settings["browser"]
+    products_cfg = settings.get("products") or {}
     host = str(email.get("smtp_host") or "")
     if "naver.com" in host:
         preset = "네이버 메일"
@@ -112,6 +293,10 @@ def init_setting_state(settings: dict) -> None:
         "em_pass": email.get("password", ""),
         "em_to": email.get("to", ""),
         "cooldown": int(alerts.get("cooldown_hours") or 12),
+        "auto_on": bool(settings["schedule"].get("auto_enabled", True)),
+        "pr_interval": INTERVAL_LABELS.get(int(products_cfg.get("default_interval_minutes") or 60), "1시간마다"),
+        "pr_min_on": bool(products_cfg.get("default_min_price_enabled", True)),
+        "pr_min_ratio": int(products_cfg.get("default_min_price_ratio") or 40),
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -158,6 +343,12 @@ def collect_settings_from_widgets(base: dict) -> dict:
         }
     )
     settings["alerts"]["cooldown_hours"] = int(st.session_state["cooldown"])
+    settings["schedule"]["auto_enabled"] = bool(st.session_state["auto_on"])
+    settings["products"] = {
+        "default_interval_minutes": INTERVAL_OPTIONS[st.session_state["pr_interval"]],
+        "default_min_price_enabled": bool(st.session_state["pr_min_on"]),
+        "default_min_price_ratio": int(st.session_state["pr_min_ratio"]),
+    }
     return settings
 
 
@@ -176,65 +367,53 @@ def apply_email_preset() -> None:
 settings = storage.load_settings()
 init_setting_state(settings)
 
+# 등록을 마친 뒤에 칸을 비우는 일은 위젯을 만들기 전에 해야 안전하다.
+if st.session_state.pop("_quick_reset", False):
+    for key, value in QUICK_DEFAULTS.items():
+        st.session_state[key] = value
+for key, value in QUICK_DEFAULTS.items():
+    st.session_state.setdefault(key, value)
 
-# ---------------------------------------------------------------- 사이드바
+
+# ---------------------------------------------------------------- 공용 데이터
+products = storage.load_products()
+latest = storage.load_latest()
+auto_enabled = bool(settings["schedule"].get("auto_enabled", True))
+enabled_count = len([p for p in products if p["enabled"]])
+hits_total = sum(len((result or {}).get("hits", [])) for result in latest.values())
+products_with_hits = len([1 for result in latest.values() if (result or {}).get("hits")])
+checked_stamps = [
+    str(result.get("checked_at") or "") for result in latest.values() if result.get("checked_at")
+]
+last_checked_text = when_text(max(checked_stamps)) if checked_stamps else "—"
+
+
+def on_product_toggle(product_id: str, key: str) -> None:
+    product = storage.find_product(product_id)
+    if not product:
+        return
+    product["enabled"] = bool(st.session_state.get(key, True))
+    storage.upsert_product(product)
+    flash(f"'{product['name']}' 감시를 {'켰습니다' if product['enabled'] else '껐습니다'}.")
+
+
+# ---------------------------------------------------------------- 사이드바(짧게)
 with st.sidebar:
-    st.markdown("## 🔎 공구 최저가 감시")
-    st.caption("리브셀렉 · 내 공구가보다 싼 상품을 찾아 알려 드립니다.")
+    st.markdown('<div class="ls-brand">🛍️ 리브셀렉 최저가 감시</div>', unsafe_allow_html=True)
+    st.markdown(
+        '<div class="ls-brand-sub">내 공구가보다 싼 상품을 찾아<br>화면에 보여 주고 알려 드립니다.</div>',
+        unsafe_allow_html=True,
+    )
 
-    auto_on = st.toggle(
-        "자동 감시 켜기",
-        value=bool(settings["schedule"].get("auto_enabled", True)),
-        help="이 프로그램(검은 창)이 켜져 있는 동안만 자동으로 점검합니다.",
+    dot = "on" if auto_enabled else "off"
+    status_html = (
+        f'<div class="ls-side-status"><span class="ls-dot {dot}"></span>자동 감시 '
+        f'<b>{"ON" if auto_enabled else "OFF"}</b><br>'
+        f'<span class="ls-muted">{esc(next_check_summary(products, auto_enabled))}</span><br>'
+        f'<span class="ls-muted">감시 중 {enabled_count}개 · 최근 점검 {esc(last_checked_text)}</span></div>'
     )
-    if auto_on != bool(settings["schedule"].get("auto_enabled", True)):
-        settings["schedule"]["auto_enabled"] = auto_on
-        storage.save_settings(settings)
+    st.markdown(status_html, unsafe_allow_html=True)
 
-    st.divider()
-    st.markdown("### 네이버 조회")
-    st.caption(
-        "네이버 공식 쇼핑 검색 API 는 2026-07-31 부로 종료되었습니다. "
-        "키를 비워 두면 자동으로 쇼핑 검색 페이지에서 읽습니다."
-    )
-    st.radio(
-        "조회 방식",
-        options=["auto", "api", "page"],
-        format_func=lambda v: {"auto": "자동 (권장)", "api": "공식 API 키만", "page": "페이지 수집만"}[v],
-        key="naver_mode",
-        horizontal=True,
-    )
-    st.text_input("Client ID (선택)", key="naver_id", placeholder="키가 없으면 비워 두세요")
-    st.text_input("Client Secret (선택)", key="naver_secret", type="password")
-    st.slider("한 번에 볼 상품 수", 10, 100, step=10, key="naver_display")
-
-    st.divider()
-    st.markdown("### 쿠팡 조회")
-    st.checkbox("쿠팡도 함께 조회", key="cp_enabled")
-    st.slider("쿠팡 상품 수", 5, 40, step=5, key="cp_max")
-    st.checkbox(
-        "브라우저 창 보이기 (막힐 때 켜 보세요)",
-        key="br_headless",
-        help="차단이 잦으면 켜 두면 실제 사람처럼 보여 성공률이 올라갑니다. 이 PC에 설치된 크롬을 자동화 표시 없이 띄웁니다(창이 잠깐 떠요).",
-    )
-    st.checkbox(
-        "설치된 크롬을 그대로 써서 접속 (권장)",
-        key="br_real_chrome",
-        help="이 PC의 크롬을 자동화 도구 없이(순수 CDP) 띄워 붙입니다. 자동화 흔적(Runtime.enable)을 남기지 않고, 검색은 홈에서 검색창에 입력해 Enter 를 누르는 방식입니다. 크롬·엣지가 없으면 저절로 내장 브라우저로 넘어갑니다.",
-    )
-    st.checkbox(
-        "검색 전에 사이트 홈을 한 번 거치기 (권장)",
-        key="br_warmup",
-        help="네이버·쿠팡 검색은 홈에서 검색창에 입력하는 방식이라 항상 홈을 거칩니다. 이 설정은 그 밖의 페이지를 읽을 때 홈을 한 번 거쳐 쿠키를 받을지 정합니다.",
-    )
-    st.slider("페이지 기다리는 시간(초)", 15, 90, step=5, key="br_timeout")
-
-    st.divider()
-    st.markdown("### 네이버·쿠팡 로그인")
-    st.caption(
-        "네이버 쇼핑이 로그인 화면으로 넘기거나 쿠팡이 막으면, 여기서 **한 번만** 로그인해 두세요. "
-        "로그인 상태(쿠키)는 이 PC의 `data/browser_profile` 폴더에만 남고, 비밀번호는 저장하지 않습니다."
-    )
     if st.button(
         "🌐 네이버·쿠팡 로그인 창 열기",
         use_container_width=True,
@@ -248,52 +427,10 @@ with st.sidebar:
         else:
             flash(outcome.get("message") or "로그인 창을 열지 못했습니다.", "error")
         st.rerun()
-    st.caption("창을 닫은 뒤부터 자동 점검이 이 로그인 상태를 씁니다(창이 열려 있는 동안은 한 회차를 건너뜁니다).")
 
     st.divider()
-    st.markdown("### 알림")
-    st.checkbox("텔레그램으로 받기", key="tg_enabled")
-    st.text_input("봇 토큰", key="tg_token", type="password", placeholder="123456:ABC-DEF...")
-    st.text_input("대화 ID(chat_id)", key="tg_chat", placeholder="예: 123456789")
-
-    st.checkbox("이메일로 받기", key="em_enabled")
-    st.selectbox(
-        "메일 서버",
-        options=["네이버 메일", "Gmail", "직접 입력"],
-        key="em_preset",
-        on_change=apply_email_preset,
-    )
-    st.text_input("SMTP 주소", key="em_host")
-    st.number_input("포트", min_value=1, max_value=65535, step=1, key="em_port")
-    st.checkbox("SSL(465) 사용", key="em_ssl")
-    st.text_input("보내는 메일 주소", key="em_user", placeholder="예: naver_id@naver.com")
-    st.text_input("비밀번호 / 앱 비밀번호", key="em_pass", type="password")
-    st.text_input("받는 메일 주소", key="em_to", placeholder="비우면 보내는 주소로")
-    st.slider("같은 가격 재알림 쉬는 시간(시간)", 1, 48, step=1, key="cooldown")
-
-    current = collect_settings_from_widgets(settings)
-    col_save, col_test = st.columns(2)
-    if col_save.button("💾 설정 저장", type="primary", use_container_width=True):
-        storage.save_settings(current)
-        flash("설정을 저장했습니다.")
-        st.rerun()
-    if col_test.button("🔔 테스트 알림", use_container_width=True):
-        results = notifier.send_test(current)
-        for res in results:
-            if res["ok"]:
-                flash(f"{res['channel']} 테스트 알림을 보냈습니다. ({res['detail']})")
-            else:
-                flash(f"{res['channel']} 실패: {res['detail']}", "error")
-        st.rerun()
-
-    st.divider()
-    st.caption("사용설명서: 프로그램 폴더의 **사용설명서.txt**")
-    if runner is not None:
-        st.caption(f"자동 점검기: {'작동 중' if runner.running else '멈춤'}")
-
-    st.divider()
-    st.markdown("### 프로그램 업데이트")
-    st.caption(f"지금 버전: {updater.version_label()}")
+    version_info = updater.local_version() or {}
+    st.caption(f"지금 버전: {updater.short_sha(version_info.get('sha')) if version_info else '아직 기록 없음'}")
     if st.button(
         "🔄 업데이트 받기",
         use_container_width=True,
@@ -320,57 +457,316 @@ with st.sidebar:
             )
         st.rerun()
 
+    st.caption("사용설명서: 프로그램 폴더의 **사용설명서.txt**")
 
-# ---------------------------------------------------------------- 화면 머리
+
+# ---------------------------------------------------------------- 머리말
 show_flash()
-products = storage.load_products()
-latest = storage.load_latest()
 
-head_left, head_mid, head_right = st.columns([2, 1, 1])
-with head_left:
-    st.markdown("### 리브셀렉 공구 최저가 감시")
-    st.caption("내 공구가보다 싼 상품이 나오면 화면에 빨갛게 표시하고, 텔레그램·메일로 알려 드립니다.")
-with head_mid:
-    st.metric("감시 상품", f"{len([p for p in products if p['enabled']])}개")
-with head_right:
-    hits_total = sum(len(result.get("hits", [])) for result in latest.values())
-    st.metric("최근 조건 충족", f"{hits_total}건")
+st.markdown('<div class="ls-page-title">리브셀렉 공구 최저가 감시</div>', unsafe_allow_html=True)
+st.markdown(
+    '<div class="ls-page-sub">공구가보다 싼 상품이 나오면 🚨 로 표시하고 텔레그램·메일로 알려 드립니다. '
+    "가격은 배송비까지 더한 실구매가로 비교합니다.</div>",
+    unsafe_allow_html=True,
+)
 
-def render_items(result: dict, limit: int = 20) -> None:
+# ---------------------------------------------------------------- KPI 카드
+k1, k2, k3, k4 = st.columns(4)
+with k1:
+    st.markdown(
+        kpi_card("등록 상품", f"{len(products)}개", f"감시 켜짐 {enabled_count}개 · 꺼짐 {len(products) - enabled_count}개"),
+        unsafe_allow_html=True,
+    )
+with k2:
+    st.markdown(
+        kpi_card(
+            "최저가 포착",
+            f"{hits_total}건",
+            f"특가 상품 {products_with_hits}개" if hits_total else "아직 특가 없음",
+            tone="hot" if hits_total else "",
+        ),
+        unsafe_allow_html=True,
+    )
+with k3:
+    st.markdown(
+        kpi_card(
+            "마지막 점검",
+            last_checked_text,
+            f"{len(checked_stamps)}개 상품 기록" if checked_stamps else "아직 점검 전",
+            small=True,
+        ),
+        unsafe_allow_html=True,
+    )
+with k4:
+    st.markdown(
+        kpi_card(
+            "자동 감시",
+            "ON" if auto_enabled else "OFF",
+            next_check_summary(products, auto_enabled),
+            tone="on" if auto_enabled else "off",
+        ),
+        unsafe_allow_html=True,
+    )
+
+# ---------------------------------------------------------------- 바로 쓰는 버튼
+act_left, act_right = st.columns([1.05, 2])
+with act_left:
+    if st.button("🔍 지금 바로 전체 점검", type="primary", use_container_width=True, key="check_all"):
+        if not [p for p in products if p["enabled"]]:
+            flash("감시 중인 상품이 없습니다. 아래 [➕ 새 공구 상품 등록]에서 먼저 등록해 주세요.", "warning")
+            st.rerun()
+        else:
+            outcome = None
+            with st.status("점검 중입니다…", expanded=True) as status:
+                st.write("네이버와 쿠팡에서 가격을 읽고 있습니다. 상품 수에 따라 1~3분 걸립니다.")
+                try:
+                    outcome = monitor.run_check(settings=storage.load_settings())
+                except Exception as exc:  # 화면이 죽지 않게
+                    status.update(label="점검 중 오류", state="error")
+                    st.error(f"점검 중 문제가 생겼습니다: {exc}")
+                    outcome = None
+                if outcome is not None and outcome.get("busy"):
+                    status.update(label="이미 점검 중", state="error")
+                    st.warning(outcome.get("message", "이미 점검 중입니다."))
+                elif outcome is not None:
+                    status.update(label="점검 완료", state="complete")
+                    for result in outcome.get("results", []):
+                        note = result.get("alert", {}).get("message", "")
+                        if note:
+                            st.write(f"· {result.get('product_name', '')} — {note}")
+                    flash(outcome.get("message", "점검을 마쳤습니다."))
+            if outcome is not None and not outcome.get("busy"):
+                st.rerun()
+with act_right:
+    st.caption(
+        "자동 감시를 켜 두면 상품마다 정한 주기(기본값은 [⚙️ 설정] 탭)에 맞춰 알아서 점검합니다. "
+        "상품을 더 넣으려면 아래 [➕ 새 공구 상품 등록]을 펼쳐 주세요."
+    )
+
+with st.expander("➕ 새 공구 상품 등록", expanded=not products):
+    with st.form("quick_add_form"):
+        q1, q2, q3, q4, q5 = st.columns([2.1, 1.15, 1.3, 1.75, 0.8])
+        with q1:
+            st.text_input("상품 이름", key="q_name", placeholder="예: 샤오미 무선 핸디 청소기")
+        with q2:
+            st.number_input("우리 공구가(원)", min_value=0, step=1000, key="q_price")
+        with q3:
+            st.selectbox(
+                "비교 기준",
+                options=[filters.COMPARE_LE, filters.COMPARE_LT],
+                format_func=lambda v: filters.COMPARE_OPTIONS[v],
+                key="q_compare",
+                help="배송비까지 더한 실구매가로 비교합니다. '이하'는 같을 때도, '미만'은 더 쌀 때만 알립니다.",
+            )
+        with q4:
+            st.selectbox(
+                "배송 조건 필터",
+                options=[filters.SHIPPING_ALL, filters.SHIPPING_FREE],
+                format_func=lambda v: filters.SHIPPING_OPTIONS[v],
+                key="q_shipping",
+                help="'무료배송·로켓배송만'은 배송비가 드는 상품과 배송비를 확인하지 못한 상품을 뺍니다.",
+            )
+        with q5:
+            st.markdown("<div style='height:1.72rem'></div>", unsafe_allow_html=True)
+            submitted = st.form_submit_button("등록", type="primary", use_container_width=True)
+    st.caption(
+        "제외 키워드·최소 정상가·감시 주기는 [⚙️ 설정] 탭의 기본값으로 들어갑니다. "
+        "등록한 뒤 [📦 감시 상품] 탭에서 상품마다 바꿀 수 있어요."
+    )
+    if submitted:
+        name = st.session_state["q_name"].strip()
+        price = int(st.session_state["q_price"])
+        if not name:
+            st.error("상품 이름을 적어 주세요.")
+        elif price <= 0:
+            st.error("우리 공구가를 1원 이상으로 적어 주세요.")
+        else:
+            defaults = storage.load_settings().get("products") or {}
+            product = {
+                "id": uuid.uuid4().hex[:10],
+                "name": name,
+                "keyword": name,
+                "our_price": price,
+                "compare_mode": st.session_state["q_compare"],
+                "shipping_filter": st.session_state["q_shipping"],
+                "exclude_keywords": "",
+                "min_price_enabled": bool(defaults.get("default_min_price_enabled", True)),
+                "min_price_ratio": int(defaults.get("default_min_price_ratio") or 40),
+                "interval_minutes": int(defaults.get("default_interval_minutes") or 60),
+                "enabled": True,
+                "memo": "",
+                "created_at": storage.iso(),
+            }
+            storage.upsert_product(product)
+            st.session_state["_quick_reset"] = True
+            flash(f"'{product['name']}' 상품을 등록했습니다. [🔍 지금 바로 전체 점검]을 눌러 확인해 보세요.")
+            st.rerun()
+
+
+# ---------------------------------------------------------------- 점검 결과
+def source_foot(result: dict) -> str:
+    parts = []
+    for label, key in (("네이버", "naver"), ("쿠팡", "coupang")):
+        src = (result.get("sources") or {}).get(key) or {}
+        state = src.get("status")
+        if state == "ok":
+            extra = f" ({src['method']})" if src.get("method") else ""
+            parts.append(f"{label} {src.get('count', 0)}건{extra}")
+        elif state == "error":
+            parts.append(f"{label} 오류: {src.get('message', '')}")
+        elif state == "skipped":
+            parts.append(f"{label} 꺼짐")
+    stats = result.get("stats") or {}
+    if stats:
+        dropped = [f"제외 {stats.get('excluded', 0)}"] if stats.get("excluded") else []
+        if stats.get("cheap"):
+            dropped.append(f"최소가 미달 {stats['cheap']}")
+        if stats.get("shipping"):
+            dropped.append(f"배송 조건 미달 {stats['shipping']}")
+        tail = f" ({', '.join(dropped)})" if dropped else ""
+        parts.append(f"모은 {stats.get('total', 0)}건 → 남은 {stats.get('kept', 0)}건{tail}")
+    alert = (result.get("alert") or {}).get("message")
+    if alert:
+        parts.append(f"알림: {alert}")
+    return " · ".join(parts)
+
+
+def item_rows(items: list[dict], product: dict) -> list[dict]:
     rows = []
-    for item in result.get("items", [])[:limit]:
+    for item in items:
         view = filters.describe(item)
+        below = item.get("below")
+        if below is None:
+            below = filters.is_hit(int(view.get("total_price") or 0), int(product.get("our_price") or 0), filters.compare_mode(product))
         rows.append(
             {
-                "조건 충족": "🔴" if item.get("below") else "",
+                "판정": "🚨 특가" if below else "—",
+                "실구매가": won(view.get("total_price")),
                 "상품가": won(view.get("price")),
                 "배송비": view.get("shipping_text") or shipping.fee_text(view.get("shipping_fee")),
-                "실구매가": won(view.get("total_price")),
                 "배송유형": view.get("shipping_type") or shipping.UNKNOWN_TYPE,
                 "판매처": item.get("mall") or "-",
                 "상품명": item.get("title") or "",
-                "링크": item.get("link") or "",
+                "바로가기": item.get("link") or "",
             }
         )
-    if rows:
+    return rows
+
+
+ITEM_COLUMNS = {
+    "판정": st.column_config.TextColumn("판정", width="small"),
+    "실구매가": st.column_config.TextColumn("실구매가", width="small"),
+    "상품가": st.column_config.TextColumn("상품가", width="small"),
+    "배송비": st.column_config.TextColumn("배송비", width="small"),
+    "배송유형": st.column_config.TextColumn("배송유형", width="small"),
+    "판매처": st.column_config.TextColumn("판매처", width="small"),
+    "상품명": st.column_config.TextColumn("상품명", width="large"),
+    "바로가기": st.column_config.LinkColumn("바로가기", display_text="열기", width="small"),
+}
+
+
+def render_result_card(product: dict, result: dict | None) -> None:
+    badge_html, tone, state = result_badge(product, result)
+    sub = (
+        f"공구가 {won(product['our_price'])} · {filters.compare_label(product)} · {filters.shipping_label(product)}"
+    )
+    if result:
+        metrics = [
+            ("최저 실구매가", won(result.get("lowest_price")) if result.get("lowest_price") else "-", state == "hit"),
+            ("최저가 판매처", result.get("lowest_mall") or "-", False),
+            ("발견 시각", when_text(result.get("checked_at")), False),
+            ("공구가", won(product["our_price"]), False),
+        ]
+    else:
+        metrics = [("공구가", won(product["our_price"]), False), ("최저 실구매가", "-", False)]
+    st.markdown(product_card(product["name"], sub, badge_html, tone, metrics), unsafe_allow_html=True)
+
+    if not result:
+        st.caption("아직 점검한 적이 없습니다. 위의 [🔍 지금 바로 전체 점검]을 눌러 주세요.")
+        return
+
+    hits = result.get("hits") or []
+    if hits:
+        st.markdown(
+            f'<div class="ls-foot" style="margin-top:8px"><b style="color:#b91c1c">🚨 {esc(filters.hit_label(product))} '
+            f"{len(hits)}건</b> — 실구매가가 공구가 {esc(won(product['our_price']))}보다 낮습니다.</div>",
+            unsafe_allow_html=True,
+        )
         st.dataframe(
-            rows,
+            item_rows(hits[:20], product),
             hide_index=True,
             use_container_width=True,
-            column_config={
-                "링크": st.column_config.LinkColumn("링크", display_text="열기"),
-                "조건 충족": st.column_config.TextColumn("조건 충족", width="small"),
-                "배송비": st.column_config.TextColumn("배송비", width="small"),
-                "배송유형": st.column_config.TextColumn("배송유형", width="small"),
-                "실구매가": st.column_config.TextColumn("실구매가", width="small"),
-            },
+            column_config=ITEM_COLUMNS,
         )
 
+    items = result.get("items") or []
+    if items:
+        label = f"📋 전체 비교 표 {len(items)}건"
+        with st.expander(label, expanded=False):
+            st.dataframe(
+                item_rows(items, product),
+                hide_index=True,
+                use_container_width=True,
+                height=min(38 * len(items) + 40, 420),
+                column_config=ITEM_COLUMNS,
+            )
 
-tabs = st.tabs(["📦 감시 상품", "🔍 점검 결과", "📊 점검 이력", "📖 도움말"])
+    foot = source_foot(result)
+    if foot:
+        st.markdown(f'<div class="ls-foot">{esc(foot)}</div>', unsafe_allow_html=True)
+    st.write("")
 
 
-# ---------------------------------------------------------------- 상품 폼
+tab_results, tab_products, tab_history, tab_settings, tab_help = st.tabs(
+    ["📊 점검 결과", "📦 감시 상품", "📜 점검 이력", "⚙️ 설정", "📖 도움말"]
+)
+
+with tab_results:
+    @st.fragment(run_every=15)
+    def live_results() -> None:
+        mode = st.session_state.get("res_filter", RESULT_FILTERS[0])
+        products_now = storage.load_products()
+        latest_now = storage.load_latest()
+        if not products_now:
+            st.info("아직 등록된 상품이 없습니다. 위의 [➕ 새 공구 상품 등록]에서 첫 상품을 추가해 보세요.")
+            return
+        shown = 0
+        for product in products_now:
+            result = latest_now.get(product["id"])
+            _, _, state = result_badge(product, result)
+            if mode == "🚨 특가만" and state != "hit":
+                continue
+            if mode == "⚠️ 오류만" and state != "error":
+                continue
+            shown += 1
+            render_result_card(product, result)
+        if shown == 0:
+            if mode == "🚨 특가만":
+                st.info("지금은 공구가보다 싼 상품이 없습니다. 😌 조건에 맞는 상품이 나오면 여기에 표시됩니다.")
+            elif mode == "⚠️ 오류만":
+                st.info("오류로 끝난 점검이 없습니다. 모두 정상적으로 읽었습니다.")
+            else:
+                st.info("표시할 결과가 없습니다.")
+
+    top_l, top_r = st.columns([1.7, 1])
+    with top_l:
+        st.radio(
+            "보기",
+            options=RESULT_FILTERS,
+            horizontal=True,
+            key="res_filter",
+            label_visibility="collapsed",
+        )
+    with top_r:
+        st.markdown(
+            '<div style="text-align:right;font-size:.74rem;color:#6b7280;padding-top:.55rem">'
+            "15초마다 자동으로 새로 고칩니다</div>",
+            unsafe_allow_html=True,
+        )
+    live_results()
+
+
+# ---------------------------------------------------------------- 감시 상품
 def product_fields(prefix: str) -> dict:
     st.text_input("상품 이름", key=f"{prefix}_name", placeholder="예: 샤오미 무선 핸디 청소기")
     st.text_input(
@@ -456,23 +852,127 @@ def run_check_ui(product_ids: list[str] | None) -> None:
             st.warning(outcome.get("message", "이미 점검 중입니다."))
             return
         status.update(label="점검 완료", state="complete")
-        results = outcome.get("results", [])
-        for result in results:
+        for result in outcome.get("results", []):
             note = result.get("alert", {}).get("message", "")
             if note:
-                st.write(f"· {result.get('product_name','')} — {note}")
+                st.write(f"· {result.get('product_name', '')} — {note}")
         flash(outcome.get("message", "점검을 마쳤습니다."))
     st.rerun()
 
 
-# ---------------------------------------------------------------- 탭 1: 상품
-with tabs[0]:
-    st.subheader("상품 등록")
-    if "new_seeded" not in st.session_state:
+with tab_products:
+    if st.session_state.pop("_new_reset", False) or "new_seeded" not in st.session_state:
         seed_product_state("new")
         st.session_state["new_seeded"] = True
 
-    with st.expander("➕ 새 상품 추가", expanded=not products):
+    head_l, head_r = st.columns([1, 1])
+    with head_l:
+        st.markdown('<div class="ls-section-title">감시 상품</div>', unsafe_allow_html=True)
+    with head_r:
+        st.caption(f"등록 {len(products)}개 · 감시 켜짐 {enabled_count}개")
+
+    if not products:
+        st.info("아직 등록된 상품이 없습니다. 위의 [➕ 새 공구 상품 등록]에서 바로 추가할 수 있어요.")
+
+    for product in products:
+        result = latest.get(product["id"], {})
+        badge_html, _, _ = result_badge(product, result or None)
+        if not product["enabled"]:
+            badge_html = badge("⏸ 감시 꺼짐", "gray")
+        interval_label = INTERVAL_LABELS.get(product["interval_minutes"], "수동")
+        last = storage.last_checked(product["id"])
+        last_text = last.strftime("%m-%d %H:%M") if last else "아직 없음"
+        next_check = monitor.next_check_time(product)
+        next_text = next_check.strftime("%m-%d %H:%M") if next_check and product["enabled"] else "—"
+        sub = (
+            f"공구가 {won(product['our_price'])} · {filters.compare_label(product)} · "
+            f"{filters.shipping_label(product)} · 주기 {esc(interval_label)}"
+        )
+        st.markdown(
+            product_card(
+                product["name"],
+                sub,
+                badge_html,
+                "off" if not product["enabled"] else ("hit" if result.get("hits") else "ok"),
+                [
+                    ("최저 실구매가", won(result.get("lowest_price")) if result.get("lowest_price") else "-", bool(result.get("hits"))),
+                    ("최근 점검", last_text, False),
+                    ("다음 점검", next_text, False),
+                    ("최소 정상가", won(filters.min_price_floor(product)) if product["min_price_enabled"] else "끔", False),
+                ],
+            ),
+            unsafe_allow_html=True,
+        )
+        en_key = f"en_{product['id']}_{1 if product['enabled'] else 0}"
+        c1, c2, c3 = st.columns([1.6, 1, 1])
+        with c1:
+            st.toggle(
+                "감시 켜기",
+                value=product["enabled"],
+                key=en_key,
+                on_change=on_product_toggle,
+                args=(product["id"], en_key),
+            )
+        with c2:
+            if st.button("🔍 이 상품만 점검", key=f"check_{product['id']}", use_container_width=True):
+                run_check_ui([product["id"]])
+        with c3:
+            if st.button("🗑 삭제", key=f"del_{product['id']}", use_container_width=True):
+                st.session_state[f"confirm_del_{product['id']}"] = True
+
+        if st.session_state.get(f"confirm_del_{product['id']}"):
+            st.warning(f"'{product['name']}' 상품을 정말 지울까요? 점검 기록은 남습니다.")
+            cc1, cc2 = st.columns([1, 1])
+            if cc1.button("정말 삭제", key=f"confirm_yes_{product['id']}", type="primary"):
+                storage.delete_product(product["id"])
+                st.session_state.pop(f"confirm_del_{product['id']}", None)
+                flash("상품을 삭제했습니다.")
+                st.rerun()
+            if cc2.button("취소", key=f"confirm_no_{product['id']}"):
+                st.session_state.pop(f"confirm_del_{product['id']}", None)
+                st.rerun()
+
+        prefix = f"edit_{product['id']}"
+        if f"{prefix}_name" not in st.session_state:
+            seed_product_state(prefix, product)
+
+        with st.expander("✏️ 조건 수정 (제외 키워드·최소 정상가·감시 주기)"):
+            st.caption(
+                f"검색어: {product['keyword']} · 제외: {product['exclude_keywords'] or '없음'}"
+                + (f" · 메모: {product['memo']}" if product["memo"] else "")
+            )
+            with st.form(f"edit_form_{product['id']}"):
+                product_fields(prefix)
+                saved = st.form_submit_button("수정 저장", type="primary")
+
+        if saved:
+            new_name = st.session_state[f"{prefix}_name"].strip()
+            if not new_name:
+                st.error("상품 이름을 적어 주세요.")
+            else:
+                updated = dict(product)
+                updated.update(
+                    {
+                        "name": new_name,
+                        "keyword": st.session_state[f"{prefix}_keyword"].strip() or new_name,
+                        "our_price": int(st.session_state[f"{prefix}_price"]),
+                        "compare_mode": st.session_state[f"{prefix}_compare"],
+                        "shipping_filter": st.session_state[f"{prefix}_shipping"],
+                        "exclude_keywords": st.session_state[f"{prefix}_exclude"].strip(),
+                        "min_price_enabled": bool(st.session_state[f"{prefix}_min_on"]),
+                        "min_price_ratio": int(st.session_state[f"{prefix}_min_ratio"]),
+                        "interval_minutes": INTERVAL_OPTIONS[st.session_state[f"{prefix}_interval"]],
+                        "enabled": bool(st.session_state[f"{prefix}_enabled"]),
+                        "memo": st.session_state[f"{prefix}_memo"].strip(),
+                    }
+                )
+                storage.upsert_product(updated)
+                flash(f"'{updated['name']}' 상품을 수정했습니다.")
+                st.rerun()
+        st.write("")
+
+    st.divider()
+    with st.expander("➖ 상세 옵션까지 넣어 등록 (제외 키워드·최소 정상가·감시 주기)", expanded=False):
         product_fields("new")
         if st.button("상품 등록", type="primary", key="add_product"):
             data = {
@@ -501,244 +1001,256 @@ with tabs[0]:
                     "created_at": storage.iso(),
                 }
                 storage.upsert_product(product)
-                for key in list(st.session_state.keys()):
-                    if key.startswith("new_"):
-                        del st.session_state[key]
+                st.session_state["_new_reset"] = True
                 flash(f"'{product['name']}' 상품을 등록했습니다.")
                 st.rerun()
 
-    st.subheader(f"등록된 상품 ({len(products)}개)")
-    if not products:
-        st.info("아직 등록된 상품이 없습니다. 위에서 첫 상품을 추가해 보세요.")
 
-    for product in products:
-        result = latest.get(product["id"], {})
-        interval_label = INTERVAL_LABELS.get(product["interval_minutes"], "수동")
-        last_checked = storage.last_checked(product["id"])
-        last_text = last_checked.strftime("%m-%d %H:%M") if last_checked else "아직 없음"
-        hits = len(result.get("hits", []))
-
-        title = (
-            f"{'🟢' if product['enabled'] else '⚪'} **{product['name']}** · "
-            f"공구가 {won(product['our_price'])} · {interval_label} · 최근 점검 {last_text}"
-            + (f" · 🔴 {filters.hit_label(product)} {hits}건" if hits else "")
-        )
-        with st.expander(title):
-            c1, c2, c3, c4 = st.columns(4)
-            c1.metric("최저 실구매가", won(result.get("lowest_price")) if result.get("lowest_price") else "-")
-            c2.metric("최저가 판매처", result.get("lowest_mall") or "-")
-            c3.metric(filters.hit_label(product), f"{hits}건")
-            c4.metric("최소 정상가", won(filters.min_price_floor(product)) if product["min_price_enabled"] else "끔")
-
-            st.caption(
-                f"비교: {filters.compare_label(product)} · 배송 조건: {filters.shipping_label(product)}"
-            )
-            st.caption(
-                f"검색어: {product['keyword']} · 제외: {product['exclude_keywords'] or '없음'}"
-                + (f" · 메모: {product['memo']}" if product["memo"] else "")
-            )
-            next_check = monitor.next_check_time(product)
-            if next_check and product["enabled"]:
-                st.caption(f"다음 자동 점검: {next_check.strftime('%m-%d %H:%M')}")
-
-            prefix = f"edit_{product['id']}"
-            if f"{prefix}_name" not in st.session_state:
-                seed_product_state(prefix, product)
-
-            with st.form(f"edit_form_{product['id']}"):
-                st.markdown("**상품 수정**")
-                product_fields(prefix)
-                saved = st.form_submit_button("수정 저장")
-
-            if saved:
-                new_name = st.session_state[f"{prefix}_name"].strip()
-                if not new_name:
-                    st.error("상품 이름을 적어 주세요.")
-                else:
-                    updated = dict(product)
-                    updated.update(
-                        {
-                            "name": new_name,
-                            "keyword": st.session_state[f"{prefix}_keyword"].strip() or new_name,
-                            "our_price": int(st.session_state[f"{prefix}_price"]),
-                            "compare_mode": st.session_state[f"{prefix}_compare"],
-                            "shipping_filter": st.session_state[f"{prefix}_shipping"],
-                            "exclude_keywords": st.session_state[f"{prefix}_exclude"].strip(),
-                            "min_price_enabled": bool(st.session_state[f"{prefix}_min_on"]),
-                            "min_price_ratio": int(st.session_state[f"{prefix}_min_ratio"]),
-                            "interval_minutes": INTERVAL_OPTIONS[st.session_state[f"{prefix}_interval"]],
-                            "enabled": bool(st.session_state[f"{prefix}_enabled"]),
-                            "memo": st.session_state[f"{prefix}_memo"].strip(),
-                        }
-                    )
-                    storage.upsert_product(updated)
-                    flash(f"'{updated['name']}' 상품을 수정했습니다.")
-                    st.rerun()
-
-            b1, b2 = st.columns([1, 1])
-            if b1.button("🔍 이 상품만 지금 점검", key=f"check_{product['id']}"):
-                run_check_ui([product["id"]])
-            if b2.button("🗑 삭제", key=f"del_{product['id']}"):
-                st.session_state[f"confirm_del_{product['id']}"] = True
-            if st.session_state.get(f"confirm_del_{product['id']}"):
-                st.warning(f"'{product['name']}' 상품을 정말 지울까요? 점검 기록은 남습니다.")
-                cc1, cc2 = st.columns(2)
-                if cc1.button("정말 삭제", key=f"confirm_yes_{product['id']}", type="primary"):
-                    storage.delete_product(product["id"])
-                    st.session_state.pop(f"confirm_del_{product['id']}", None)
-                    flash("상품을 삭제했습니다.")
-                    st.rerun()
-                if cc2.button("취소", key=f"confirm_no_{product['id']}"):
-                    st.session_state.pop(f"confirm_del_{product['id']}", None)
-                    st.rerun()
-
-            if result.get("items"):
-                render_items(result)
-
-# ---------------------------------------------------------------- 탭 2: 결과
-with tabs[1]:
-    st.subheader("점검 결과")
-    left, right = st.columns([1, 2])
-    with left:
-        if st.button("🔄 지금 바로 전체 점검", type="primary", use_container_width=True):
-            run_check_ui(None)
-    with right:
-        st.caption("자동 감시가 켜져 있으면 설정한 주기마다 알아서 점검합니다. 아래 화면은 15초마다 새로 고쳐집니다.")
-
-    @st.fragment(run_every=15)
-    def live_results() -> None:
-        products_now = storage.load_products()
-        latest_now = storage.load_latest()
-        if not products_now:
-            st.info("등록된 상품이 없습니다. '감시 상품' 탭에서 먼저 추가해 주세요.")
-            return
-        for product in products_now:
-            result = latest_now.get(product["id"])
-            st.markdown(f"#### {product['name']} <span style='font-size:0.8em;color:gray'>공구가 {won(product['our_price'])}</span>", unsafe_allow_html=True)
-            if not result:
-                st.caption("아직 점검한 적이 없습니다. '이 상품만 지금 점검'을 눌러 보세요.")
-                continue
-            st.caption(f"마지막 점검: {result.get('checked_at', '-').replace('T', ' ')[:16]} · 결과 {result.get('status','-')}")
-            hits = result.get("hits", [])
-            if hits:
-                st.error(
-                    f"🔴 {filters.hit_label(product)} {len(hits)}건 — 아래 실구매가(상품가+배송비)가 "
-                    f"우리 공구가 {won(product['our_price'])}보다 낮습니다."
-                )
-                for hit in hits[:10]:
-                    view = filters.describe(hit)
-                    title = hit.get("title") or ""
-                    link = hit.get("link") or ""
-                    line = f"**실구매 {won(view['total_price'])}** · {hit.get('mall','')} — {title}"
-                    if view["shipping_fee"] is None:
-                        detail = f"상품 {won(view['price'])} + 배송비 별도확인"
-                    elif view["shipping_fee"] == 0:
-                        detail = f"상품 {won(view['price'])} + 배송비 무료"
-                    else:
-                        detail = f"상품 {won(view['price'])} + 배송비 {won(view['shipping_fee'])}"
-                    line += f" ({detail} · {view['shipping_type']})"
-                    if link:
-                        st.markdown(f"🔴 :red[{line}] · [상품 열기]({link})")
-                    else:
-                        st.markdown(f"🔴 :red[{line}]")
-                if len(hits) > 10:
-                    st.caption(f"… 외 {len(hits) - 10}건은 아래 표에서 확인하세요.")
-
-            stats = result.get("stats", {})
-            st.caption(
-                f"모은 상품 {stats.get('total', 0)}건 → 남은 {stats.get('kept', 0)}건 "
-                f"(제외 키워드 {stats.get('excluded', 0)}건, 최소가 미달 {stats.get('cheap', 0)}건"
-                + (f", 배송 조건 미달 {stats['shipping']}건" if stats.get("shipping") else "")
-                + ")"
-            )
-
-            for label, key in (("네이버", "naver"), ("쿠팡", "coupang")):
-                src = (result.get("sources") or {}).get(key, {})
-                state = src.get("status")
-                if state == "ok":
-                    extra = f" · {src.get('message')}" if src.get("message") else ""
-                    st.caption(f"{label}: {src.get('count', 0)}건 ({src.get('method', '')}){extra}")
-                elif state == "error":
-                    st.warning(f"{label} 조회 오류: {src.get('message', '')}")
-                elif state == "skipped":
-                    st.caption(f"{label}: 설정에서 꺼져 있음")
-
-            alert = result.get("alert", {})
-            if alert.get("message"):
-                st.caption(f"알림: {alert['message']}")
-            render_items(result)
-            st.divider()
-
-    live_results()
-
-
-# ---------------------------------------------------------------- 탭 3: 이력
-with tabs[2]:
-    st.subheader("점검 이력")
+# ---------------------------------------------------------------- 점검 이력
+with tab_history:
+    st.markdown('<div class="ls-section-title">점검 이력</div>', unsafe_allow_html=True)
     history = storage.load_history()
     if not history:
-        st.info("아직 점검 기록이 없습니다.")
+        st.info("아직 점검 기록이 없습니다. [🔍 지금 바로 전체 점검]을 한 번 눌러 보세요.")
     else:
+        f1, f2, f3 = st.columns([1, 1.1, 1])
+        with f1:
+            period = st.selectbox("기간", options=PERIOD_FILTERS, key="hist_period")
+        with f2:
+            names = ["전체 상품"] + sorted({str(r.get("product") or "") for r in history if r.get("product")})
+            picked_name = st.selectbox("상품", options=names, key="hist_product")
+        with f3:
+            statuses = ["전체 상태"] + sorted({str(r.get("status") or "") for r in history if r.get("status")})
+            picked_status = st.selectbox("상태", options=statuses, key="hist_status")
+
+        now = storage.now_kst()
+        cutoffs = {
+            "전체 기간": None,
+            "오늘": now.replace(hour=0, minute=0, second=0, microsecond=0),
+            "최근 7일": now - timedelta(days=7),
+            "최근 30일": now - timedelta(days=30),
+        }
+        cutoff = cutoffs.get(period)
+        filtered = []
+        for record in history:
+            when = storage.parse_iso(record.get("time"))
+            if cutoff is not None and (when is None or when < cutoff):
+                continue
+            if picked_name != "전체 상품" and str(record.get("product") or "") != picked_name:
+                continue
+            if picked_status != "전체 상태" and str(record.get("status") or "") != picked_status:
+                continue
+            filtered.append(record)
+
+        st.caption(f"조건에 맞는 기록 {len(filtered)}건 / 전체 {len(history)}건")
         rows = []
-        for record in reversed(history[-500:]):
+        for record in reversed(filtered[-500:]):
             rows.append(
                 {
-                    "점검 시각": str(record.get("time", "")).replace("T", " ")[:16],
+                    "점검 시각": when_text(record.get("time")),
                     "상품": record.get("product", ""),
                     "상태": record.get("status", ""),
-                    "네이버": record.get("naver", ""),
-                    "쿠팡": record.get("coupang", ""),
+                    "최저 실구매가": won(record.get("lowest_price")) if record.get("lowest_price") else "-",
                     "최저 상품가": won(record.get("lowest_product_price")) if record.get("lowest_product_price") else "-",
                     "배송비": shipping.fee_text(record.get("lowest_shipping_fee"))
                     if record.get("lowest_shipping_fee") not in ("", None)
                     else "-",
-                    "최저 실구매가": won(record.get("lowest_price")) if record.get("lowest_price") else "-",
                     "배송유형": record.get("lowest_shipping_type", "") or "-",
                     "최저가 판매처": record.get("lowest_mall", ""),
                     "조건 충족": record.get("hits", 0),
+                    "네이버": record.get("naver", ""),
+                    "쿠팡": record.get("coupang", ""),
                     "알림": record.get("alert", ""),
                     "비고": record.get("note", ""),
                 }
             )
-        st.dataframe(rows, hide_index=True, use_container_width=True, height=520)
+        if rows:
+            st.dataframe(
+                rows,
+                hide_index=True,
+                use_container_width=True,
+                height=min(38 * len(rows) + 40, 520),
+                column_config={
+                    "점검 시각": st.column_config.TextColumn("점검 시각", width="small"),
+                    "상태": st.column_config.TextColumn("상태", width="small"),
+                    "최저 실구매가": st.column_config.TextColumn("최저 실구매가", width="small"),
+                    "최저 상품가": st.column_config.TextColumn("최저 상품가", width="small"),
+                    "배송비": st.column_config.TextColumn("배송비", width="small"),
+                    "배송유형": st.column_config.TextColumn("배송유형", width="small"),
+                    "조건 충족": st.column_config.NumberColumn("조건 충족", width="small"),
+                    "상품": st.column_config.TextColumn("상품", width="medium"),
+                },
+            )
+        else:
+            st.info("고른 조건에 맞는 기록이 없습니다.")
 
-    c1, c2 = st.columns([1, 1])
-    c1.download_button(
-        "⬇ 점검 이력 CSV 내려받기 (엑셀에서 열림)",
-        data=storage.history_csv_text(),
-        file_name="liveselek_점검이력.csv",
-        mime="text/csv",
-        use_container_width=True,
-    )
-    if c2.button("이력 지우기", use_container_width=True):
-        st.session_state["confirm_clear_history"] = True
-    if st.session_state.get("confirm_clear_history"):
-        st.warning("점검 이력을 모두 지울까요? 되돌릴 수 없습니다.")
-        d1, d2 = st.columns(2)
-        if d1.button("정말 지우기", type="primary"):
-            storage.clear_history()
-            st.session_state.pop("confirm_clear_history", None)
-            flash("점검 이력을 지웠습니다.")
-            st.rerun()
-        if d2.button("취소"):
-            st.session_state.pop("confirm_clear_history", None)
-            st.rerun()
+        c1, c2 = st.columns([1.4, 1])
+        c1.download_button(
+            "⬇ 이력 CSV 내려받기 (엑셀에서 열림)",
+            data=storage.history_csv_text(filtered),
+            file_name="liveselek_점검이력.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+        if c2.button("이력 지우기", use_container_width=True, key="clear_history"):
+            st.session_state["confirm_clear_history"] = True
+        if st.session_state.get("confirm_clear_history"):
+            st.warning("점검 이력을 모두 지울까요? 되돌릴 수 없습니다.")
+            d1, d2 = st.columns(2)
+            if d1.button("정말 지우기", type="primary", key="clear_history_yes"):
+                storage.clear_history()
+                st.session_state.pop("confirm_clear_history", None)
+                flash("점검 이력을 지웠습니다.")
+                st.rerun()
+            if d2.button("취소", key="clear_history_no"):
+                st.session_state.pop("confirm_clear_history", None)
+                st.rerun()
 
 
-# ---------------------------------------------------------------- 탭 4: 도움말
-with tabs[3]:
-    st.subheader("빠른 사용법")
+# ---------------------------------------------------------------- 설정
+with tab_settings:
+    st.markdown('<div class="ls-section-title">설정</div>', unsafe_allow_html=True)
+    st.caption("여기서 바꾼 값은 아래 [💾 설정 저장]을 눌러야 반영됩니다. (네이버·쿠팡 로그인 창은 왼쪽 위 버튼)")
+
+    left, right = st.columns(2)
+
+    with left:
+        st.markdown('<div class="ls-sub">🕒 자동 감시</div>', unsafe_allow_html=True)
+        st.toggle(
+            "자동 감시 켜기",
+            key="auto_on",
+            help="이 프로그램(검은 창)이 켜져 있는 동안만 자동으로 점검합니다.",
+        )
+        st.selectbox(
+            "새 상품 기본 감시 주기",
+            options=list(INTERVAL_OPTIONS.keys()),
+            key="pr_interval",
+            help="새로 등록하는 상품의 기본 주기입니다. 상품마다 [📦 감시 상품] 탭에서 따로 바꿀 수 있습니다.",
+        )
+        st.checkbox("새 상품에 최소 정상가 필터 기본으로 켜기", key="pr_min_on")
+        st.slider(
+            "가짜 최저가 제외 — 공구가의 몇 % 미만은 뺄까요",
+            10,
+            100,
+            step=5,
+            key="pr_min_ratio",
+            help="공구가의 이 비율보다 싼 상품은 미끼·소모품으로 보고 후보에서 뺍니다(새 상품 기본값).",
+        )
+
+        st.divider()
+        st.markdown('<div class="ls-sub">🔐 브라우저·차단 회피</div>', unsafe_allow_html=True)
+        st.checkbox(
+            "브라우저 창 보이기 (막힐 때 켜 보세요)",
+            key="br_headless",
+            help="차단이 잦으면 켜 두면 실제 사람처럼 보여 성공률이 올라갑니다. 이 PC에 설치된 크롬을 자동화 표시 없이 띄웁니다(창이 잠깐 떠요).",
+        )
+        st.checkbox(
+            "설치된 크롬을 그대로 써서 접속 (권장)",
+            key="br_real_chrome",
+            help="이 PC의 크롬을 자동화 도구 없이(순수 CDP) 띄워 붙입니다. 자동화 흔적(Runtime.enable)을 남기지 않고, 검색은 홈에서 검색창에 입력해 Enter 를 누르는 방식입니다. 크롬·엣지가 없으면 저절로 내장 브라우저로 넘어갑니다.",
+        )
+        st.checkbox(
+            "검색 전에 사이트 홈을 한 번 거치기 (권장)",
+            key="br_warmup",
+            help="네이버·쿠팡 검색은 홈에서 검색창에 입력하는 방식이라 항상 홈을 거칩니다. 이 설정은 그 밖의 페이지를 읽을 때 홈을 한 번 거쳐 쿠키를 받을지 정합니다.",
+        )
+        st.slider("페이지 기다리는 시간(초)", 15, 90, step=5, key="br_timeout")
+
+    with right:
+        st.markdown('<div class="ls-sub">🌐 조회 설정</div>', unsafe_allow_html=True)
+        st.radio(
+            "조회 방식",
+            options=["auto", "api", "page"],
+            format_func=lambda v: {"auto": "자동 (권장)", "api": "공식 API 키만", "page": "페이지 수집만"}[v],
+            key="naver_mode",
+            horizontal=True,
+        )
+        st.caption(
+            "네이버 공식 쇼핑 검색 API 는 2026-07-31 부로 종료되었습니다. "
+            "키를 비워 두면 자동으로 쇼핑 검색 페이지에서 읽습니다."
+        )
+        n1, n2 = st.columns(2)
+        with n1:
+            st.text_input("Client ID (선택)", key="naver_id", placeholder="키가 없으면 비워 두세요")
+        with n2:
+            st.text_input("Client Secret (선택)", key="naver_secret", type="password")
+        st.slider("한 번에 볼 상품 수", 10, 100, step=10, key="naver_display")
+        c1, c2 = st.columns([1, 1])
+        with c1:
+            st.checkbox("쿠팡도 함께 조회", key="cp_enabled")
+        with c2:
+            st.slider("쿠팡 상품 수", 5, 40, step=5, key="cp_max")
+
+        st.divider()
+        st.markdown('<div class="ls-sub">🔔 알림</div>', unsafe_allow_html=True)
+        st.toggle("텔레그램으로 받기", key="tg_enabled")
+        t1, t2 = st.columns([1.4, 1])
+        with t1:
+            st.text_input("봇 토큰", key="tg_token", type="password", placeholder="123456:ABC-DEF...")
+        with t2:
+            st.text_input("대화 ID(chat_id)", key="tg_chat", placeholder="예: 123456789")
+
+        st.toggle("이메일로 받기", key="em_enabled")
+        e1, e2 = st.columns([1, 1])
+        with e1:
+            st.selectbox(
+                "메일 서버",
+                options=["네이버 메일", "Gmail", "직접 입력"],
+                key="em_preset",
+                on_change=apply_email_preset,
+            )
+        with e2:
+            st.number_input("포트", min_value=1, max_value=65535, step=1, key="em_port")
+        st.text_input("SMTP 주소", key="em_host")
+        st.checkbox("SSL(465) 사용", key="em_ssl")
+        st.text_input("보내는 메일 주소", key="em_user", placeholder="예: naver_id@naver.com")
+        st.text_input("비밀번호 / 앱 비밀번호", key="em_pass", type="password")
+        st.text_input("받는 메일 주소", key="em_to", placeholder="비우면 보내는 주소로")
+        with st.expander("앱 비밀번호 받는 방법"):
+            st.markdown(
+                "**네이버 메일** — 네이버 메일 왼쪽 아래 [환경설정] → [POP3/IMAP 설정] → "
+                "[IMAP/SMTP 설정]을 '사용함'으로 저장한 뒤, 2단계 인증을 켠 계정은 [앱 비밀번호]를 만들어 넣으세요.\n\n"
+                "**Gmail** — Google 계정 → 보안 → 2단계 인증을 켠 뒤 [앱 비밀번호] 16자리를 만들어 넣으세요. "
+                "(Gmail 일반 비밀번호는 막혀 있습니다.)"
+            )
+        st.slider("같은 가격 재알림 쉬는 시간(시간)", 1, 48, step=1, key="cooldown")
+
+    st.divider()
+    current = collect_settings_from_widgets(settings)
+    b1, b2, b3 = st.columns([1, 1, 2])
+    if b1.button("💾 설정 저장", type="primary", use_container_width=True, key="save_settings"):
+        storage.save_settings(current)
+        flash("설정을 저장했습니다.")
+        st.rerun()
+    if b2.button("🔔 테스트 알림", use_container_width=True, key="test_alert"):
+        results = notifier.send_test(current)
+        for res in results:
+            if res["ok"]:
+                flash(f"{res['channel']} 테스트 알림을 보냈습니다. ({res['detail']})")
+            else:
+                flash(f"{res['channel']} 실패: {res['detail']}", "error")
+        st.rerun()
+    with b3:
+        st.caption("설정은 이 PC의 data 폴더에만 저장됩니다. 비밀번호는 화면에 그대로 남지 않습니다.")
+
+
+# ---------------------------------------------------------------- 도움말
+with tab_help:
+    st.markdown('<div class="ls-section-title">빠른 사용법</div>', unsafe_allow_html=True)
     st.markdown(
         """
-1. **상품 등록**: '감시 상품' 탭에서 상품 이름·검색 키워드·우리 공구가를 적고 저장하세요.
+1. **상품 등록**: 맨 위 **[➕ 새 공구 상품 등록]** 을 펼쳐 상품 이름·우리 공구가만 넣고 [등록]을 누르면 끝입니다.
    · **비교 기준**: '공구가 이하(<=)'는 같을 때도, '공구가 미만(<)'은 더 쌀 때만 알립니다. (기본: 이하)
    · **배송 조건 필터**: '무료배송·로켓배송만'을 고르면 배송비가 드는 상품과 배송비를 확인하지 못한 상품은 뺍니다. (기본: 전체)
-2. **알림 설정**: 왼쪽에서 텔레그램(봇 토큰·대화 ID) 또는 이메일 정보를 넣고 '설정 저장' → '테스트 알림'으로 확인하세요.
-3. **자동 감시**: 왼쪽 '자동 감시 켜기'를 켜 두면 프로그램이 켜져 있는 동안 30분·1시간·2시간마다 알아서 점검합니다.
-4. **결과 확인**: '점검 결과'에서 빨간색으로 표시된 **실구매가(상품가+배송비)** 가 우리 공구가보다 낮은 상품입니다.
+   · 제외 키워드·최소 정상가·감시 주기는 **[📦 감시 상품]** 탭에서 상품마다 바꿀 수 있습니다.
+2. **점검**: 맨 위 **[🔍 지금 바로 전체 점검]** 을 누르면 등록한 상품을 한 번에 점검합니다.
+   · 상품 하나만 볼 때는 [📦 감시 상품] 탭에서 [🔍 이 상품만 점검]을 누르세요.
+3. **알림 설정**: **[⚙️ 설정]** 탭 오른쪽에서 텔레그램(봇 토큰·대화 ID) 또는 이메일 정보를 넣고 [💾 설정 저장] → [🔔 테스트 알림]으로 확인하세요.
+4. **자동 감시**: [⚙️ 설정] 탭에서 '자동 감시 켜기'를 켜 두면 프로그램이 켜져 있는 동안 정해진 주기마다 알아서 점검합니다.
+5. **결과 확인**: [📊 점검 결과] 탭에서 🚨 배지가 붙은 상품의 **실구매가(상품가+배송비)** 가 우리 공구가보다 낮습니다.
    표의 '상품가 / 배송비 / 실구매가 / 배송유형' 열을 보면 왜 그런지 바로 알 수 있습니다.
    배송비를 읽지 못한 상품은 '배송비 별도확인'으로 표시됩니다.
-5. **이력**: '점검 이력'에서 CSV로 내려받아 엑셀에서 볼 수 있습니다.
+6. **이력**: [📜 점검 이력] 탭에서 기간·상품·상태로 걸러 보고, CSV로 내려받아 엑셀에서 볼 수 있습니다.
         """
     )
     st.info(
