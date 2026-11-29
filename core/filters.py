@@ -103,6 +103,30 @@ def core_words(text: str) -> list[str]:
     return words
 
 
+def trim_noise_edges(phrase: str) -> str:
+    """검색어 양 끝의 수량·단위·흔한 수식어만 덜어 낸 구절.
+
+    '카이스 시티트럭 4종 세트' → '카이스 시티트럭'
+    (상품명이 '카이스 시티트럭 4종'이나 '카이스 시티트럭'만 적혀 있어도 같은 상품으로 보기 위해).
+    가운데 단어는 건드리지 않으므로 단어를 따로따로 맞추는 것과는 다르다.
+    """
+    words = str(phrase or "").split()
+    while words and (words[0] in _NOISE_WORDS or _NUMBER_UNIT.match(words[0])):
+        words.pop(0)
+    while words and (words[-1] in _NOISE_WORDS or _NUMBER_UNIT.match(words[-1])):
+        words.pop()
+    return " ".join(words)
+
+
+def phrase_candidates(product: dict) -> list[str]:
+    """상품명에 통째로 들어 있어야 하는 구절 후보(검색어, 끝의 수량·수식어를 덜어 낸 검색어)."""
+    phrase = search_phrase(product)
+    if not phrase:
+        return []
+    trimmed = trim_noise_edges(phrase)
+    return [phrase] if not trimmed or trimmed == phrase else [phrase, trimmed]
+
+
 def title_matches_keyword(title: str, product: dict) -> bool:
     """상품명에 검색 키워드가 그대로 들어 있는가(대소문자·앞뒤/연속 공백만 무시).
 
@@ -110,22 +134,24 @@ def title_matches_keyword(title: str, product: dict) -> bool:
       '카이스 시티트럭' → '하하컴퍼니 카이스 시티트럭 중장비 4종 세트' 통과,
       '시티트럭 시리즈'·'아이윌컴퍼니'·'카이스 중장비'는 제외.
       띄어쓰기만 다르게 적은 '카이스시티트럭'도 같은 상품으로 본다.
+    - 등록한 검색어 끝에 '4종 세트' 같은 수량·수식어가 붙어 있으면 그것만 덜어 낸 구절도 본다
+      ('카이스 시티트럭 4종 세트' → '카이스 시티트럭 4종'·'카이스 시티트럭' 제목도 통과).
+      가운데 단어를 따로따로 맞추지는 않으므로 '카이스 중장비'는 여전히 빠진다.
     - 검색 키워드를 비워 두었으면 상품명에서 뽑은 핵심 단어가 모두 들어 있는지 본다.
     - 가릴 단어가 하나도 없으면 막지 않는다.
     """
     title_text = _phrase(title)
-    phrase = search_phrase(product)
-    if phrase:
-        if phrase in title_text:
+    title_flat = _normalize(title_text)
+    for phrase in phrase_candidates(product):
+        if phrase in title_text or _normalize(phrase) in title_flat:
             return True
-        # 띄어쓰기만 다른 표기(카이스시티트럭·카이스  시티트럭)도 같은 상품으로 본다
-        return _normalize(phrase) in _normalize(title_text)
+    if search_phrase(product):
+        return False
 
     words = core_words((product or {}).get("name") or "")
     if not words:
         return True
-    flat = _normalize(title_text)
-    return all(_normalize(word) in flat for word in words)
+    return all(_normalize(word) in title_flat for word in words)
 
 
 def title_matches(title: str, word: str) -> bool:

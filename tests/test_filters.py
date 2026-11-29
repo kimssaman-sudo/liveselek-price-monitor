@@ -183,6 +183,27 @@ def test_keyword_phrase_ignores_case_and_repeated_spaces():
     assert not filters.title_matches_keyword("City Bus", product)
 
 
+def test_keyword_with_trailing_unit_still_matches_short_title():
+    """검색어 끝에 붙은 '4종 세트'는 덜어 내고 '카이스 시티트럭' 구절로 본다(실제 메일 사례)."""
+    product = {"keyword": "카이스 시티트럭 4종 세트"}
+    assert filters.phrase_candidates(product) == ["카이스 시티트럭 4종 세트", "카이스 시티트럭"]
+    assert filters.title_matches_keyword("하하컴퍼니 카이스 시티트럭 19,800원", product)
+    assert filters.title_matches_keyword("하하컴퍼니 카이스 시티트럭 중장비 4종 세트", product)
+    assert filters.title_matches_keyword("카이스 시티트럭 4종", product)
+    # 그래도 단어를 따로따로 맞추지는 않는다
+    assert not filters.title_matches_keyword("카이스 중장비", product)
+    assert not filters.title_matches_keyword("시티트럭 시리즈 키즈캔디", product)
+
+
+def test_phrase_candidates_keep_meaningful_middle_words():
+    assert filters.trim_noise_edges("무선 청소기 2개") == "무선 청소기"
+    assert filters.trim_noise_edges("4종 카이스 시티트럭 세트") == "카이스 시티트럭"
+    assert filters.trim_noise_edges("카이스 시티트럭") == "카이스 시티트럭"
+    assert filters.trim_noise_edges("세트") == ""
+    # 가운데에 낀 수량·수식어는 그대로 둔다(구절이 통째로 들어가야 한다)
+    assert filters.trim_noise_edges("카이스 4종 세트 트럭") == "카이스 4종 세트 트럭"
+
+
 def test_name_words_are_used_when_keyword_is_empty():
     product = {"name": "카이스 시티트럭 4종 세트", "keyword": ""}
     assert filters.core_words("카이스 시티트럭 4종 세트") == ["카이스", "시티트럭"]
