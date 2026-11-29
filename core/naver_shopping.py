@@ -11,6 +11,11 @@
 1번이 '자동 접속 확인(CAPTCHA)'·로그인 요구·접근 제한으로 막히면 2번 → 3번 순서로 다시 시도한다.
 2번 통합검색은 상품 카드 8개 정도를 주지만 상품명·가격·판매처·링크·배송비가 모두 들어 있어
 최저가 확인에는 충분하다.
+
+상품 링크로는 네이버 경유 주소(``cr3.shopping.naver.com/v2/bridge/…``)를 쓰지 않는다.
+네이버 검색을 거치지 않고 메일·새 탭에서 열면 '요청하신 주소가 올바른 요청이 아닙니다' 화면이
+나오기 때문에, 판매처 실제 주소 → 카탈로그(``catalogMatchingId``) → 통합검색(상품명) 순서로
+바로 열리는 주소를 고른다.
 """
 
 from __future__ import annotations
@@ -36,6 +41,9 @@ MOBILE_SEARCH_URL = "https://msearch.shopping.naver.com/search/all?query={query}
 #: 각 경로를 읽었을 때 점검 기록에 남길 한 줄.
 ROUTE_NOTE_NEXEARCH = "네이버 쇼핑이 막혀 통합검색(검색 결과의 쇼핑 영역)에서 읽었습니다."
 ROUTE_NOTE_MOBILE = "네이버 쇼핑·통합검색이 막혀 모바일 쇼핑에서 읽었습니다."
+#: 네이버가 상품 카드에 붙이는 경유(추적) 주소의 표시. 메일·새 탭처럼 네이버 검색을 거치지
+#: 않고 열면 '요청하신 주소가 올바른 요청이 아닙니다' 화면이 나오므로 상품 링크로 쓰지 않는다.
+BRIDGE_URL_MARKERS = ("cr3.shopping.naver.com", "/bridge/", "searchgate")
 
 KNOWN_MALLS = [
     "11번가", "G마켓", "지마켓", "옥션", "쿠팡", "스마트스토어", "네이버", "SSG", "롯데온",
@@ -269,6 +277,67 @@ def _is_paid_node(node: dict) -> bool:
     return False
 
 
+def is_bridge_url(url) -> bool:
+    """네이버 경유(cr3·bridge) 주소인가. 이런 주소는 외부에서 열면 오류 화면이 나온다."""
+    text = str(url or "").strip().lower()
+    if not text:
+        return False
+    return any(marker in text for marker in BRIDGE_URL_MARKERS)
+
+
+def _usable_link(url) -> str:
+    """http(s) 주소 가운데 외부에서도 그대로 열리는 것만 돌려준다(경유 주소는 빈 값)."""
+    text = _ESCAPED_SLASH_RE.sub("/", str(url or "")).strip()
+    if not re.match(r"(?i)^https?://", text):
+        return ""
+    if is_bridge_url(text):
+        return ""
+    return text
+
+
+def _catalog_url(identifier) -> str:
+    """네이버 가격비교 카탈로그 주소(카탈로그 번호일 때만). 일반 브라우저에서 바로 열린다."""
+    text = str(identifier or "").strip()
+    if text.isdigit() and int(text) > 0:
+        return f"{BASE_URL}/catalog/{text}"
+    return ""
+
+
+def _search_result_url(title) -> str:
+    """상품명으로 여는 네이버 통합검색 주소. 어떤 브라우저에서 열어도 오류가 나지 않는다."""
+    word = _plain(title)
+    if not word:
+        return ""
+    return NEXEARCH_URL.format(query=quote(word))
+
+
+def _link_from_node(node: dict, title: str, product_id: str = "") -> str:
+    """상품 덩어리(JSON)에서 외부에서 바로 열리는 상품 주소를 고른다.
+
+    판매처 실제 주소 → 네이버 카탈로그(``catalogMatchingId``) → 통합검색(상품명) 순서이고,
+    ``productClickUrl`` 처럼 네이버를 거치는 경유 주소는 쓰지 않는다. ``nvMid`` 는 카탈로그
+    번호가 아닐 때가 있어(카탈로그 주소로 열면 '상품이 없습니다') 카탈로그 주소로 쓰지 않는다.
+    """
+    for key in ("productUrl", "mallProductUrl", "link", "crUrl", "productClickUrl"):
+        value = node.get(key)
+        if isinstance(value, dict):
+            for sub in ("pcUrl", "mobileUrl", "url"):
+                link = _usable_link(value.get(sub))
+                if link:
+                    return link
+        else:
+            link = _usable_link(value)
+            if link:
+                return link
+    link = _catalog_url(node.get("catalogMatchingId"))
+    if link:
+        return link
+    link = _search_result_url(title)
+    if link:
+        return link
+    return _catalog_url(product_id)
+
+
 def _item_from_node(node: dict) -> dict | None:
     title = _clean(node.get("productTitle") or node.get("productName") or node.get("name"))
     if not title:
@@ -284,12 +353,7 @@ def _item_from_node(node: dict) -> dict | None:
     mall = _clean(node.get("mallName"))
     if not mall:
         mall = "네이버(여러 판매처)" if _to_int(node.get("mallCount")) > 0 else "네이버"
-    link = (
-        node.get("mallProductUrl")
-        or node.get("crUrl")
-        or node.get("link")
-        or (f"{BASE_URL}/catalog/{product_id}" if product_id else "")
-    )
+    link = _link_from_node(node, title, product_id)
     rocket = _is_rocket_node(node)
     shipping_fee = _shipping_from_node(node)
     if rocket and shipping_fee is None:
@@ -366,6 +430,29 @@ def _shipping_from_rsc(text: str, pos: int) -> tuple[int | None, bool]:
     return shipping_fee, rocket
 
 
+#: RSC 스트림에서 상품 주소를 찾는 모양(가까운 것부터 본다).
+_RSC_LINK_PATTERNS = (
+    r'"productUrl"\s*:\s*\{[^{}]*?"pcUrl"\s*:\s*"((?:[^"\\]|\\.)*)"',
+    r'"productUrl"\s*:\s*"((?:[^"\\]|\\.)*)"',
+    r'"(?:mallProductUrl|crUrl|link)"\s*:\s*"((?:[^"\\]|\\.)*)"',
+)
+
+
+def _rsc_link(text: str, pos: int, title: str, product_id: str) -> str:
+    """RSC 스트림의 상품 위치(pos) 근처에서 외부에서 열리는 상품 주소를 고른다.
+
+    경유(cr3·bridge) 주소는 건너뛰고, 없으면 상품명 통합검색 주소를 쓴다.
+    """
+    for pattern in _RSC_LINK_PATTERNS:
+        match = _nearest(text, pattern, pos, span=2500)
+        if not match:
+            continue
+        link = _usable_link(_js_unescape(match.group(1)))
+        if link:
+            return link
+    return _search_result_url(title) or _catalog_url(product_id)
+
+
 def _items_from_rsc(text: str, limit: int) -> list[dict]:
     if '"productTitle"' not in text:
         return []
@@ -383,10 +470,7 @@ def _items_from_rsc(text: str, limit: int) -> list[dict]:
         mall = _clean(_js_unescape(mall_match.group(1))) if mall_match else "네이버"
         id_match = _nearest(text, r'"id"\s*:\s*"?(\d{5,})', pos, span=1500)
         product_id = id_match.group(1) if id_match else ""
-        link_match = _nearest(text, r'"(?:mallProductUrl|crUrl)"\s*:\s*"((?:[^"\\]|\\.)*)"', pos, span=2500)
-        link = _js_unescape(link_match.group(1)) if link_match else (
-            f"{BASE_URL}/catalog/{product_id}" if product_id else ""
-        )
+        link = _rsc_link(text, pos, title, product_id)
         shipping_fee, rocket = _shipping_from_rsc(text, pos)
         items.append(
             {
@@ -447,7 +531,10 @@ def _items_from_dom(html: str, limit: int) -> list[dict]:
         if rocket and shipping_fee is None:
             shipping_fee = 0
 
-        link = href if href.startswith("http") else BASE_URL + href
+        link = _usable_link(href if href.startswith("http") else BASE_URL + href)
+        if not link:
+            # 경유 주소(구조가 바뀌어 여기로 잡힌 경우)는 외부에서 열리지 않는다 → 상품명 검색 주소로 바꾼다.
+            link = _search_result_url(title)
         items.append(
             {
                 "source": "naver",
@@ -565,20 +652,13 @@ def _walk_search_cards(node, out: list, depth: int = 0) -> None:
 
 
 def _card_link(node: dict) -> str:
-    """카드의 상품 주소(판매처 실제 주소 → 네이버 경유 주소 → 카탈로그)."""
-    for key in ("productUrl", "productClickUrl", "mallProductUrl", "crUrl", "link"):
-        value = node.get(key)
-        if isinstance(value, dict):
-            for sub in ("pcUrl", "mobileUrl", "url"):
-                url = _ESCAPED_SLASH_RE.sub("/", str(value.get(sub) or "")).strip()
-                if url.startswith("http"):
-                    return url
-        elif isinstance(value, str):
-            url = _ESCAPED_SLASH_RE.sub("/", value).strip()
-            if url.startswith("http"):
-                return url
-    product_id = str(node.get("nvMid") or node.get("catalogMatchingId") or node.get("id") or "")
-    return f"{BASE_URL}/catalog/{product_id}" if product_id else ""
+    """카드의 상품 주소 — 판매처 실제 주소 → 네이버 카탈로그 → 통합검색(상품명).
+
+    ``productClickUrl``(cr3.shopping.naver.com/v2/bridge/…) 은 네이버를 거치는 경유 주소라
+    메일·새 탭에서 열면 '요청하신 주소가 올바른 요청이 아닙니다'가 뜬다. 그래서 쓰지 않는다.
+    """
+    title = _plain(node.get("productName"))
+    return _link_from_node(node, title, str(node.get("nvMid") or node.get("id") or ""))
 
 
 def _card_price(node: dict) -> int:
@@ -695,6 +775,11 @@ def _items_from_search_dom(html: str, limit: int) -> list[dict]:
         rocket = "로켓배송" in text
         if rocket and shipping_fee is None:
             shipping_fee = 0
+        link = _usable_link(link)
+        if not link:
+            # 통합검색 쇼핑 카드의 링크는 cr3.shopping.naver.com 경유 주소다.
+            # 메일·새 탭에서 열면 '요청하신 주소가 올바른 요청이 아닙니다'가 뜨므로 상품명 검색 주소로 바꿔 준다.
+            link = _search_result_url(title)
         items.append(
             {
                 "source": "naver",

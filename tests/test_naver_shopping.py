@@ -359,7 +359,8 @@ def test_parse_nexearch_reads_cards_from_embedded_state(fixture_html):
     assert catalog["mall"] == "네이버(여러 판매처)"              # 판매처 25곳
     assert catalog["shipping_fee"] == 0
     assert catalog["product_id"] == "62445931003"
-    assert catalog["link"].startswith("https://cr3.shopping.naver.com/")
+    # 묶음 카드의 productClickUrl(cr3 경유)은 쓰지 않고, 바로 열리는 카탈로그 주소를 쓴다.
+    assert catalog["link"] == "https://search.shopping.naver.com/catalog/62445931003"
 
     coupang = items[1]
     assert coupang["mall"] == "쿠팡"
@@ -386,6 +387,120 @@ def test_parse_nexearch_without_shopping_section_raises_parse_error():
         naver_shopping.parse_nexearch_html(html)
     assert "통합검색" in str(caught.value)
     assert "네이버 검색" in str(caught.value)
+
+
+# ---------------------------------------------------------------- 링크: 네이버 경유(cr3) 제외
+#: 메일·새 탭에서 그대로 열면 '요청하신 주소가 올바른 요청이 아닙니다'가 뜨는 경유 주소.
+CR3_LINK = "https://cr3.shopping.naver.com/v2/bridge/searchGate?nv_mid=62445931003&cat_id=50004212"
+
+
+def _assert_no_bridge_links(items):
+    for item in items:
+        assert item["link"], f"{item['title']}: 링크가 비었습니다"
+        assert "cr3.shopping.naver.com" not in item["link"], item["link"]
+        assert "/bridge/" not in item["link"], item["link"]
+        assert "searchGate" not in item["link"], item["link"]
+
+
+def test_bridge_url_detection():
+    assert naver_shopping.is_bridge_url(CR3_LINK) is True
+    assert naver_shopping.is_bridge_url("https://cr3.shopping.naver.com/v2/bridge/searchGate?nv_mid=1") is True
+    assert naver_shopping.is_bridge_url("https://search.shopping.naver.com/catalog/62445931003") is False
+    assert naver_shopping.is_bridge_url("https://link-web.coupang.com/re3/PCSNAVERPCSDP?pageKey=1") is False
+    assert naver_shopping.is_bridge_url("https://link.gmarket.co.kr/gate/pcs?item-no=1") is False
+    assert naver_shopping.is_bridge_url("") is False
+
+
+def test_nexearch_cards_never_link_through_cr3(fixture_html):
+    """묶음 카드·판매처 카드 모두 메일에서 눌러도 열리는 주소를 쓴다."""
+    items = naver_shopping.parse_nexearch_html(fixture_html("naver_nexearch.html"))
+    _assert_no_bridge_links(items)
+    by_id = {item["product_id"]: item for item in items}
+    assert by_id["62445931003"]["link"] == "https://search.shopping.naver.com/catalog/62445931003"
+
+
+def test_nexearch_dom_cards_replace_cr3_with_search_page(fixture_html):
+    """JSON 이 없어 화면(HTML)에서 읽은 카드도 경유 주소 대신 통합검색 주소를 쓴다."""
+    items = naver_shopping.parse_nexearch_html(fixture_html("naver_nexearch_dom.html"))
+    _assert_no_bridge_links(items)
+    by_price = {item["price"]: item for item in items}
+    assert by_price[19800]["link"] == naver_shopping.nexearch_url("카이스 시티트럭 4종 세트")
+    assert by_price[33510]["link"] == naver_shopping.nexearch_url("[하하컴퍼니] 카이스 시티트럭 4종 세트")
+
+
+def test_card_link_uses_catalog_for_bundle_card():
+    node = {"nvMid": 62445931003, "catalogMatchingId": 62445931003,
+            "productName": "<mark>카이스 시티트럭</mark> 4종 세트",
+            "productUrl": {"pcUrl": "", "mobileUrl": ""},
+            "productClickUrl": {"pcUrl": CR3_LINK}}
+    assert naver_shopping._card_link(node) == "https://search.shopping.naver.com/catalog/62445931003"
+
+
+def test_card_link_with_only_nv_mid_uses_search_page():
+    """nv_mid 는 카탈로그 번호가 아닐 때가 있다(catalog/{nv_mid} 는 '상품이 없습니다').
+
+    그런 카드는 상품명으로 여는 통합검색 주소를 쓴다.
+    """
+    node = {"nvMid": 91399529153, "productName": "<mark>카이스 시티트럭</mark> 4종 세트 트럭세트",
+            "productClickUrl": {"pcUrl": CR3_LINK}}
+    assert naver_shopping._card_link(node) == naver_shopping.nexearch_url("카이스 시티트럭 4종 세트 트럭세트")
+
+
+def test_card_link_prefers_mall_product_url():
+    node = {"nvMid": 62580285825, "productName": "하하컴퍼니 카이스 시티트럭 중장비 4종 세트",
+            "productUrl": {"pcUrl": "https://link-web.coupang.com/re3/PCSNAVERPCSDP?pageKey=7797360175"},
+            "productClickUrl": {"pcUrl": CR3_LINK}}
+    assert naver_shopping._card_link(node).startswith("https://link-web.coupang.com/")
+
+
+def test_search_cards_from_json_replace_cr3_link():
+    state_html = (
+        '<html><head><title>카이스 시티트럭 : 네이버 검색</title></head><body><script>'
+        'naver.search.ext.newshopping["shopping"]._INITIAL_STATE={"initProps":{"pagedSlot":[{"slots":['
+        '{"slotType":"CARD","data":{"nvMid":91399529153,"productName":"카이스 시티트럭 4종 세트 트럭세트",'
+        '"productClickUrl":{"pcUrl":"' + CR3_LINK.replace("&", "&") + '"},"discountedSalePrice":31960}}'
+        ']}]}}</script></body></html>'
+    )
+    items = naver_shopping.parse_nexearch_html(state_html)
+    _assert_no_bridge_links(items)
+    assert items[0]["link"] == naver_shopping.nexearch_url("카이스 시티트럭 4종 세트 트럭세트")
+
+
+def test_next_data_item_skips_bridge_cr_url():
+    """쇼핑 검색의 JSON 에 cr3 경유 주소가 들어와도 카탈로그 주소로 바꿔 준다."""
+    payload = {
+        "props": {"pageProps": {"list": [{"type": "catalog", "item": {
+            "id": "81234567890", "productTitle": "샤오미 미지아 무선 핸디 청소기",
+            "lowPrice": 32800, "mallCount": 7, "crUrl": CR3_LINK,
+        }}]}}
+    }
+    html = '<html><body><script id="__NEXT_DATA__" type="application/json">' + json.dumps(
+        payload, ensure_ascii=False
+    ) + "</script></body></html>"
+    items = naver_shopping.parse_search_html(html)
+    _assert_no_bridge_links(items)
+    assert items[0]["link"] == naver_shopping.nexearch_url("샤오미 미지아 무선 핸디 청소기")
+
+
+def test_rsc_item_skips_bridge_cr_url():
+    payload = json.dumps(
+        {
+            "item": {
+                "id": "91399529153",
+                "productTitle": "샤오미 미지아 무선 핸디 청소기",
+                "lowPrice": 32800,
+                "mallName": "쿠팡",
+                "crUrl": CR3_LINK,
+            }
+        },
+        ensure_ascii=False,
+    )
+    escaped = payload.replace("\\", "\\\\").replace('"', '\\"')
+    html = f'<html><body><script>self.__next_f.push([1,"{escaped}"])</script></body></html>'
+
+    items = naver_shopping.parse_search_html(html)
+    _assert_no_bridge_links(items)
+    assert items[0]["link"] == naver_shopping.nexearch_url("샤오미 미지아 무선 핸디 청소기")
 
 
 def test_parse_nexearch_captcha_is_reported_as_blocked():
