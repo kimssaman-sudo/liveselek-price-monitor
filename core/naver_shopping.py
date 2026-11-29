@@ -39,25 +39,70 @@ LOGIN_REQUIRED_MESSAGE = (
     "네이버 쇼핑이 로그인을 요구했습니다. 왼쪽 사이드바의 '네이버·쿠팡 로그인 창 열기'를 눌러 "
     "한 번만 로그인해 주세요."
 )
+#: 로그인 화면에만 있는 nid 주소(참고용). 쇼핑 페이지 머리말에도 늘 있으므로 이것만으로 판정하지 않는다.
 LOGIN_MARKERS = ("nid.naver.com", "nidlogin")
+#: 로그인 화면의 <title> 표시.
+LOGIN_TITLE_MARKERS = ("로그인", "sign in")
+#: 실제 로그인 **폼** 표시(``id``/``name``). 머리말의 '로그인(nid.naver.com/nidlogin.login)' 링크와는 다르다.
+LOGIN_FORM_MARKERS = (
+    'id="frmnidlogin"',
+    "id='frmnidlogin'",
+    'name="frmnidlogin"',
+    "name='frmnidlogin'",
+)
+#: 로그인 화면으로 넘기는 폼·리다이렉트(주소 링크가 아니라 실제로 submit·이동하는 것).
+LOGIN_REDIRECT_PATTERNS = (
+    r"<form[^>]*nidlogin\.login",
+    r"<meta[^>]+nidlogin\.login",
+    r"location(?:\.href)?\s*=\s*['\"]?https?://nid\.naver\.com/nidlogin",
+    r"location\.replace\(\s*['\"]?https?://nid\.naver\.com/nidlogin",
+)
+#: 상품 데이터 표시 — 이것이 있으면 로그인 안내가 섞여 있어도 결과를 쓴다.
+PRODUCT_MARKERS = ('"productTitle"', '"productName"', "/catalog/")
+
+
+def page_title(html: str, limit: int = 40) -> str:
+    """페이지의 <title> 을 한 줄로 정리해 돌려준다. limit 글자를 넘으면 줄이고 '…' 를 붙인다.
+
+    점검할 때 '지금 어떤 화면에 머물렀는지'(쇼핑 홈인지, 검색 결과인지)를 오류 메시지에 보여 주는 데 쓴다.
+    """
+    match = re.search(r"<title[^>]*>(.*?)</title>", html or "", re.S | re.I)
+    if not match:
+        return ""
+    title = re.sub(r"\s+", " ", match.group(1)).strip()
+    if not title:
+        return ""
+    if limit and len(title) > int(limit):
+        title = title[: max(1, int(limit) - 1)].rstrip() + "…"
+    return title
 
 
 def looks_like_login_page(html: str) -> bool:
     """로그인 화면으로 리다이렉트된 페이지인가.
 
-    네이버 쇼핑 검색 결과에도 헤더에 '로그인(nid.naver.com)' 링크가 늘 들어 있으므로,
-    제목이 로그인 화면이거나, nid 관련 주소가 있으면서 **상품 데이터가 하나도 없을 때**만 로그인 화면으로 본다.
+    네이버 쇼핑 페이지에는 머리말에 '로그인(nid.naver.com)' 링크가 **늘** 들어 있고, 상품 목록이
+    아직 그려지지 않은 홈·개편된 검색 결과에도 그 링크가 보인다. 그래서 nid 주소 문자열만으로
+    로그인 화면이라 단정하지 않고,
+
+    ① 실제 로그인 폼·리다이렉트(``frmNIDLogin``·``nidlogin.login``)가 있거나
+    ② 제목이 로그인 화면(``… 로그인``·``Sign in``)일 때만
+
+    로그인 화면으로 본다(상품 데이터가 이미 있으면 로그인 안내가 섞여 있어도 결과를 쓴다).
+    예전에는 'nid 주소 + 상품 데이터 없음' 만으로 판정해서, 로그인을 마친 뒤에도 홈이나 새 화면
+    구조의 검색 결과를 로그인 화면으로 오판해 '로그인을 요구했습니다' 오류가 계속 났다.
     """
     text = html or ""
-    title = re.search(r"<title[^>]*>(.*?)</title>", text, re.S | re.I)
-    title_text = re.sub(r"\s+", " ", title.group(1)).strip() if title else ""
-    if "로그인" in title_text and ("네이버" in title_text or "naver" in title_text.lower()):
+    if any(marker in text for marker in PRODUCT_MARKERS):
+        return False
+    title = page_title(text, limit=0).lower()
+    if any(marker in title for marker in LOGIN_TITLE_MARKERS):
         return True
     if not any(marker in text for marker in LOGIN_MARKERS):
         return False
-    if any(marker in text for marker in ('"productTitle"', '"productName"', "/catalog/")):
-        return False
-    return True
+    lowered = text.lower()
+    if any(marker in lowered for marker in LOGIN_FORM_MARKERS):
+        return True
+    return any(re.search(pattern, text, re.I) for pattern in LOGIN_REDIRECT_PATTERNS)
 
 
 def search_url(keyword: str) -> str:
@@ -423,8 +468,12 @@ def parse_search_html(html: str, limit: int = 30) -> list[dict]:
     if not items:
         items = _items_from_dom(html, limit)
     if not items:
+        # 지금 어떤 화면에 머물렀는지(쇼핑 홈·검색 결과·다른 구조) 바로 알 수 있게 제목을 함께 보여 준다.
+        title = page_title(html)
+        found = f" (지금 페이지 제목: '{title}')" if title else ""
         raise NaverShoppingParseError(
-            "네이버 쇼핑 페이지에서 상품을 읽지 못했습니다. 페이지 구조가 바뀌었거나 결과가 없을 수 있습니다."
+            "네이버 쇼핑 페이지에서 상품을 읽지 못했습니다" + found + ". "
+            "검색 결과로 넘어가지 않고 쇼핑 홈에 머물렀거나, 결과 화면 구조가 바뀌었거나, 결과가 없을 수 있습니다."
         )
     return items
 

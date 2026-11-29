@@ -12,10 +12,10 @@
 CDPConnection.send() 가 이 셋을 막는다 — 실수로도 나가지 않는다.
 
 쓰는 메서드
-    ``Page.enable``, ``Page.navigate``, ``DOM.getDocument``, ``DOM.querySelector``,
-    ``DOM.querySelectorAll``, ``DOM.getBoxModel``, ``DOM.focus``, ``DOM.getOuterHTML``,
-    ``Input.insertText``, ``Input.dispatchKeyEvent``, ``Input.dispatchMouseEvent``(마우스 휠 스크롤),
-    ``Browser.close``
+    ``Page.enable``, ``Page.navigate``, ``Page.getNavigationHistory``,
+    ``DOM.getDocument``, ``DOM.querySelector``, ``DOM.querySelectorAll``, ``DOM.getBoxModel``,
+    ``DOM.focus``, ``DOM.getOuterHTML``, ``Input.insertText``, ``Input.dispatchKeyEvent``,
+    ``Input.dispatchMouseEvent``(마우스 휠 스크롤), ``Browser.close``
 
 사람처럼 검색하는 흐름(``RawCDPPage.search``)
 1. 사이트 홈으로 이동 → 3초 대기(쿠키·JS 센서가 끝날 때까지)
@@ -27,7 +27,10 @@ CDPConnection.send() 가 이 셋을 막는다 — 실수로도 나가지 않는�
 5. ``DOM.getDocument(depth=-1)`` + ``DOM.getOuterHTML`` 로 화면 전체 HTML 을 읽어 돌려준다
 검색창 후보가 없거나 **모든 후보에서 포커스·입력이 실패하면** 예외로 끝내지 않고
 검색 주소(``fallback_url``)로 직접 이동한다(폴백, ``used_search_url_fallback=True``).
-Enter 로 결과가 열리지 않았을 때도 같은 폴백을 한 번 쓴다.
+Enter 를 믿었는데 결과가 열리지 않았을 때도 같은 폴백을 한 번 쓴다:
+``Page.getNavigationHistory`` 로 **지금 주소**를 확인해 검색 결과 주소로 넘어가지 않았으면(홈에 머물렀거나
+로그인 화면 등 다른 곳으로 튀었으면) 검색 주소로 직접 이동하고, 주소는 결과인데 결과 표시가 없으면
+(개편된 화면 구조) 한 번 더 같은 주소로 들어가 본다.
 
 네이버 '자동 접속 확인'(CAPTCHA)
 ``--headless=new`` 로 숨긴 창에서는 네이버 쇼핑이 거의 항상 확인 창을 띄운다. 그래서 기본값은
@@ -65,6 +68,7 @@ FORBIDDEN_METHODS = (
 ALLOWED_METHODS = (
     "Page.enable",
     "Page.navigate",
+    "Page.getNavigationHistory",
     "DOM.getDocument",
     "DOM.querySelector",
     "DOM.querySelectorAll",
@@ -520,6 +524,8 @@ class SiteSpec:
     selectors: tuple[str, ...]
     result_markers: tuple[str, ...]
     hosts: tuple[str, ...]
+    #: 검색 결과 화면의 주소에 들어 있는 문자열(지금 주소가 결과인지 확인할 때).
+    result_url_markers: tuple[str, ...] = ()
 
     def search_url(self, keyword: str) -> str:
         return self.search.format(q=quote(str(keyword).strip()))
@@ -533,6 +539,7 @@ SITES: dict[str, SiteSpec] = {
         selectors=('input[name="q"]', "input.headerSearchKeyword", "input#headerSearchKeyword"),
         result_markers=("search-product", "/vp/products/"),
         hosts=("coupang.com",),
+        result_url_markers=("/np/search", "/vp/products", "/np/categories"),
     ),
     "naver": SiteSpec(
         key="naver",
@@ -541,6 +548,7 @@ SITES: dict[str, SiteSpec] = {
         selectors=('input[title="검색어 입력"]', 'input[placeholder*="검색"]', 'input[class*="searchInput"]'),
         result_markers=('"productTitle"', "/catalog/", "productTitle"),
         hosts=("shopping.naver.com", "search.shopping.naver.com", "naver.com"),
+        result_url_markers=("search.shopping.naver.com/search", "/search/all", "/ns/search"),
     ),
 }
 
@@ -630,6 +638,8 @@ class RawCDPPage:
         self._page_enabled = False
         #: 검색창 입력 대신 검색 주소로 직접 들어간 경우 True(진단·보고용).
         self.used_search_url_fallback = False
+        #: 마지막으로 확인한 화면 주소(진단·보고용). ``Page.getNavigationHistory`` 로 읽는다.
+        self.last_url = ""
         #: 창을 숨겼는지(headless). 숨긴 창에서는 확인 창을 풀 수 없으므로 기다릴 이유가 없다.
         self.headless = bool(headless)
         #: 확인 창이 떴을 때 사람이 풀 때까지 기다리는 시간·확인 간격(초).
@@ -684,6 +694,45 @@ class RawCDPPage:
             self._send("Page.enable")
             self._page_enabled = True
         return self._send("Page.navigate", {"url": str(url)})
+
+    def current_url(self) -> str:
+        """지금 화면의 주소(``Page.getNavigationHistory`` 의 현재 항목).
+
+        ``Page.getNavigationHistory`` 는 봇 탐지의 사이드채널이 아닌 일반 메서드다(``ALLOWED_METHODS``).
+        주소를 읽지 못하면 빈 문자열을 돌려줄 뿐 예외를 내지 않는다(검색은 계속된다).
+        """
+        try:
+            result = self._send("Page.getNavigationHistory")
+        except RawCDPError:
+            return ""
+        entries = result.get("entries") or []
+        try:
+            index = int(result.get("currentIndex") or 0)
+        except (TypeError, ValueError):
+            index = 0
+        url = ""
+        if 0 <= index < len(entries) and isinstance(entries[index], dict):
+            url = str(entries[index].get("url") or "")
+        self.last_url = url
+        return url
+
+    def on_search_results_url(self, spec: SiteSpec) -> bool:
+        """지금 주소가 **검색 결과** 화면인가(홈·로그인 화면에 머물렀는지 구분).
+
+        주소를 읽지 못했으면 True 를 돌려준다 — 모르는 채로 다시 이동해 화면을 잃지 않도록
+        판단은 HTML(결과 표시) 쪽에 맡긴다.
+        """
+        url = self.current_url()
+        if not url:
+            return True
+        lowered = url.lower()
+        if lowered.startswith("about:"):
+            return False
+        if spec.key == "naver" and ("nid.naver.com" in lowered or "/login" in lowered):
+            return False
+        if spec.result_url_markers and not any(marker in lowered for marker in spec.result_url_markers):
+            return False
+        return True
 
     def document_root(self, depth: int = 0) -> int:
         """문서 노드 id."""
@@ -846,17 +895,40 @@ class RawCDPPage:
             # 확인 창이 떠 있으면 다시 이동하지 않고(풀던 창을 잃지 않게) 통과를 기다린다.
             html = self._wait_for_captcha_pass(spec)
             return html
-        if node_id and not self._looks_like_results(html, spec):
-            # Enter 로 결과가 열리지 않은 경우(자동완성·팝업 등) 한 번만 주소로 직접 확인한다.
-            self.used_search_url_fallback = True
-            self.navigate(direct_url)
-            self._wait_ms(settle_ms)
-            if scroll:
-                self.scroll()
-                self._wait_ms(scroll_wait_ms)
-            html = self.outer_html()
-            if self._needs_captcha_wait(html, spec):
-                html = self._wait_for_captcha_pass(spec)
+        if node_id and not self.on_search_results_url(spec):
+            # Enter 를 눌렀는데 주소가 검색 결과로 넘어가지 않았다(홈에 머물렀거나 다른 곳으로 튐).
+            # 검색창이 먹히지 않은 것이므로 검색 주소로 직접 들어가 결과를 읽는다.
+            log.info("검색 결과 주소로 넘어가지 않았습니다(지금 주소: %s) — 검색 주소로 직접 이동합니다.", self.last_url)
+            html = self._goto_search_url(direct_url, spec, settle_ms, scroll, scroll_wait_ms)
+        elif node_id and not self._looks_like_results(html, spec):
+            # 주소는 결과인데 결과 표시가 없을 때(개편된 화면 구조·자동완성 팝업 등) 한 번만 주소로 직접 확인한다.
+            html = self._goto_search_url(direct_url, spec, settle_ms, scroll, scroll_wait_ms)
+        return html
+
+    def _goto_search_url(
+        self,
+        url: str,
+        spec: SiteSpec | None = None,
+        settle_ms: int = HOME_SETTLE_MS,
+        scroll: bool = True,
+        scroll_wait_ms: int = SCROLL_WAIT_MS,
+    ) -> str:
+        """검색 주소로 직접 이동해 HTML 을 읽는다(Enter 로 결과가 열리지 않았을 때의 폴백)."""
+        self.used_search_url_fallback = True
+        self.navigate(url)
+        self._wait_ms(settle_ms)
+        if scroll:
+            self.scroll()
+            self._wait_ms(scroll_wait_ms)
+        html = self.outer_html()
+        if spec is not None:
+            landed = self.current_url()
+            if landed and spec.result_url_markers and not any(
+                marker in landed.lower() for marker in spec.result_url_markers
+            ):
+                log.warning("검색 주소(%s)로 이동했는데 결과 화면이 아닙니다(지금 주소: %s)", url, landed)
+        if self._needs_captcha_wait(html, spec):
+            html = self._wait_for_captcha_pass(spec)
         return html
 
     def fetch(

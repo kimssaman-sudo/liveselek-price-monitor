@@ -82,6 +82,8 @@ class FakeCDP:
         box_failures=(),
         insert_failures=0,
         html_sequence=None,
+        enter_url=None,
+        current_url="about:blank",
     ):
         self.calls = []
         self.closed = False
@@ -99,13 +101,37 @@ class FakeCDP:
         self.insert_failures = int(insert_failures)
         if not results:
             self.html = "<html><body>" + ("결과 없음 " * 200) + "</body></html>"
+        self.results = bool(results)
         #: 읽을 때마다 바뀌는 HTML 목록(없으면 html 그대로).
         self.html_sequence = [str(item) for item in (html_sequence or [])]
+        #: Enter 를 누른 뒤 열릴 주소(기본: 지금 사이트의 검색 주소, results=False 이면 그대로 머무름).
+        self.enter_url = enter_url
+        #: 방문 기록(Page.getNavigationHistory 가 돌려준다).
+        self.history = [str(current_url)]
+        #: 마지막으로 입력한 검색어(Enter 뒤 검색 주소를 만들 때 쓴다).
+        self.last_text = ""
+
+    def _search_url_for_current_site(self) -> str:
+        key = raw_cdp.site_for_url(self.history[-1])
+        if key:
+            return raw_cdp.SITES[key].search_url(self.last_text)
+        return self.history[-1]
+
     def send(self, method, params=None):
         self.calls.append((method, params))
         params = params or {}
         if method == "DOM.getDocument":
             return {"root": {"nodeId": 1}}
+        if method == "Page.navigate":
+            self.history.append(str(params.get("url") or ""))
+            return {"frameId": "F"}
+        if method == "Page.getNavigationHistory":
+            return {
+                "currentIndex": len(self.history) - 1,
+                "entries": [{"id": index, "url": url} for index, url in enumerate(self.history)],
+            }
+        if method == "Input.insertText":
+            self.last_text = str(params.get("text") or "")
         if method == "DOM.querySelector":
             return {"nodeId": self.input_nodes[0] if self.input_nodes else 0}
         if method == "DOM.querySelectorAll":
@@ -126,6 +152,12 @@ class FakeCDP:
                 # 마지막 항목은 계속 그대로 돌려준다(그 뒤로 바뀌지 않는 상황).
                 self.html = self.html_sequence.pop(0) if len(self.html_sequence) > 1 else self.html_sequence[0]
             return {"outerHTML": self.html}
+        if method == "Input.dispatchKeyEvent" and params.get("type") == "keyDown":
+            # Enter 를 누르면 크롬이 검색 결과로 이동한다(그 주소를 기록에 남긴다).
+            target = self.enter_url
+            if target is None:
+                target = self._search_url_for_current_site() if self.results else self.history[-1]
+            self.history.append(str(target))
         return {}
 
     def close(self):
@@ -502,6 +534,150 @@ def test_search_retries_with_url_when_enter_produced_no_results():
     assert len(navigated) == 2
     assert navigated[1].startswith("https://www.coupang.com/np/search?q=")
     assert page.used_search_url_fallback is True
+
+
+# ---------------------------------------------------------------- 주소(Page.getNavigationHistory) 확인
+NAVER_RESULTS_HTML = (
+    "<html><head><title>무선 청소기 : 네이버 쇼핑</title></head><body>"
+    '<div class="productTitle">상품</div>' + ("내용 " * 300) + "</body></html>"
+)
+NAVER_SEARCH_URL = (
+    "https://search.shopping.naver.com/search/all?query=%EB%AC%B4%EC%84%A0%20%EC%B2%AD%EC%86%8C%EA%B8%B0&sort=asc"
+)
+
+
+def test_navigation_history_is_an_allowed_method():
+    assert "Page.getNavigationHistory" in raw_cdp.ALLOWED_METHODS
+    assert "Page.getNavigationHistory" not in raw_cdp.FORBIDDEN_METHODS
+
+
+def test_current_url_reads_current_index_of_history():
+    class HistoryCDP:
+        def __init__(self, result):
+            self.result = result
+            self.calls = []
+
+        def send(self, method, params=None):
+            self.calls.append(method)
+            return self.result
+
+        def close(self):
+            pass
+
+    cdp = HistoryCDP({
+        "currentIndex": 1,
+        "entries": [{"url": "https://shopping.naver.com/"}, {"url": "https://search.shopping.naver.com/search/all?query=x"}],
+    })
+    page = raw_cdp.RawCDPPage(cdp)
+
+    assert page.current_url() == "https://search.shopping.naver.com/search/all?query=x"
+    assert page.last_url == "https://search.shopping.naver.com/search/all?query=x"
+    assert cdp.calls == ["Page.getNavigationHistory"]
+
+
+def test_current_url_is_empty_when_history_unavailable():
+    class BrokenCDP:
+        def send(self, method, params=None):
+            raise raw_cdp.CDPProtocolError(f"{method} 실패: not found")
+
+        def close(self):
+            pass
+
+    page = raw_cdp.RawCDPPage(BrokenCDP())
+
+    assert page.current_url() == ""
+    assert page.last_url == ""
+    # 주소를 모를 때는 다시 이동하지 않고 HTML(결과 표시)로 판단한다
+    assert page.on_search_results_url(raw_cdp.SITES["naver"]) is True
+
+
+def test_on_search_results_url_tells_home_login_and_results_apart():
+    naver = raw_cdp.SITES["naver"]
+
+    class UrlCDP:
+        def __init__(self, url):
+            self.url = url
+
+        def send(self, method, params=None):
+            return {"currentIndex": 0, "entries": [{"url": self.url}]}
+
+        def close(self):
+            pass
+
+    assert raw_cdp.RawCDPPage(UrlCDP("https://search.shopping.naver.com/search/all?query=x")).on_search_results_url(naver) is True
+    assert raw_cdp.RawCDPPage(UrlCDP("https://shopping.naver.com/")).on_search_results_url(naver) is False
+    assert raw_cdp.RawCDPPage(UrlCDP("https://nid.naver.com/nidlogin.login?mode=form")).on_search_results_url(naver) is False
+    assert raw_cdp.RawCDPPage(UrlCDP("about:blank")).on_search_results_url(naver) is False
+
+
+def test_search_asks_for_current_url_after_enter():
+    cdp = FakeCDP(html=NAVER_RESULTS_HTML, input_nodes=[11])
+    raw_cdp.RawCDPPage(cdp).search("naver", "무선 청소기", settle_ms=0, submit_wait_ms=0, scroll_wait_ms=0)
+
+    assert "Page.getNavigationHistory" in cdp.methods()
+    assert set(cdp.methods()) <= set(raw_cdp.ALLOWED_METHODS)
+
+
+def test_search_keeps_results_when_enter_reaches_search_url():
+    """Enter 로 검색 결과 주소에 들어갔으면 같은 주소로 다시 이동하지 않는다."""
+    cdp = FakeCDP(html=NAVER_RESULTS_HTML, input_nodes=[11])
+    page = raw_cdp.RawCDPPage(cdp)
+
+    html = page.search("naver", "무선 청소기", settle_ms=0, submit_wait_ms=0, scroll_wait_ms=0)
+
+    assert [params["url"] for params in cdp.params_for("Page.navigate")] == ["https://shopping.naver.com"]
+    assert page.used_search_url_fallback is False
+    assert cdp.history == ["about:blank", "https://shopping.naver.com", NAVER_SEARCH_URL]
+    assert page.last_url == NAVER_SEARCH_URL
+    assert "productTitle" in html
+
+
+def test_search_falls_back_when_enter_leaves_url_on_home():
+    """검색창에서 Enter 를 눌렀는데 주소가 검색 결과로 넘어가지 않았으면 검색 주소로 직접 이동한다."""
+    cdp = FakeCDP(
+        html=NAVER_RESULTS_HTML,
+        input_nodes=[11],
+        enter_url="https://shopping.naver.com/",      # 주소가 그대로(홈에 머묿)
+    )
+    page = raw_cdp.RawCDPPage(cdp)
+
+    html = page.search("naver", "무선 청소기", settle_ms=0, submit_wait_ms=0, scroll_wait_ms=0)
+
+    assert [params["url"] for params in cdp.params_for("Page.navigate")] == [
+        "https://shopping.naver.com",
+        NAVER_SEARCH_URL,
+    ]
+    assert page.used_search_url_fallback is True
+    assert "productTitle" in html
+
+
+def test_search_falls_back_when_enter_lands_on_login_page():
+    """Enter 뒤 로그인 화면으로 튰어도 검색 주소로 다시 이동해 결과를 읽는다."""
+    cdp = FakeCDP(
+        html=NAVER_RESULTS_HTML,
+        input_nodes=[11],
+        enter_url="https://nid.naver.com/nidlogin.login?mode=form",
+    )
+    page = raw_cdp.RawCDPPage(cdp)
+
+    page.search("naver", "무선 청소기", settle_ms=0, submit_wait_ms=0, scroll_wait_ms=0)
+
+    assert [params["url"] for params in cdp.params_for("Page.navigate")][-1] == NAVER_SEARCH_URL
+    assert page.used_search_url_fallback is True
+
+
+def test_search_reports_home_stay_once_without_extra_retry():
+    """주소 확인으로 한 번만 폴백하고(결과 표시 검사로 또 이동하지 않는다) 결과를 돌려준다."""
+    cdp = FakeCDP(
+        html=NAVER_RESULTS_HTML,
+        input_nodes=[11],
+        enter_url="https://shopping.naver.com/",
+    )
+    page = raw_cdp.RawCDPPage(cdp)
+
+    page.search("naver", "무선 청소기", settle_ms=0, submit_wait_ms=0, scroll_wait_ms=0)
+
+    assert cdp.methods().count("Page.navigate") == 2
 
 
 CAPTCHA_HTML = (

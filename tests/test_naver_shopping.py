@@ -201,3 +201,109 @@ def test_real_naver_login_redirect_page(fixture_html):
 def test_english_login_title_is_detected_without_nid_marker():
     html = "<html><head><title>NAVER 로그인</title></head><body><div>로그인</div></body></html>"
     assert naver_shopping.looks_like_login_page(html) is True
+
+
+# ---------------------------------------------------------------- 거짓 로그인 오판 방지
+SHOPPING_HOME = """
+<!DOCTYPE html>
+<html lang="ko">
+<head><title>네이버 쇼핑</title></head>
+<body>
+  <header class="header">
+    <a class="link_login" href="https://nid.naver.com/nidlogin.login?mode=form&url=https%3A%2F%2Fshopping.naver.com">로그인</a>
+    <a class="link_cart" href="https://nid.naver.com/nidlogin.login?mode=form&url=%2Fcart">장바구니</a>
+  </header>
+  <main id="__next"><div class="home">오늘의 쇼핑</div></main>
+</body>
+</html>
+"""
+
+#: 2026년 개편된 검색 결과 화면(상품 링크에 /catalog/·productTitle 이 없는 구조).
+NEW_DOM_RESULTS = """
+<html lang="ko">
+<head><title>무선 청소기 : 네이버쇼핑</title></head>
+<body>
+  <header><a href="https://nid.naver.com/nidlogin.login?mode=form">로그인</a></header>
+  <ul class="product_list">
+    <li class="item"><a href="/products/12345">LG전자 무선 청소기</a><span>32,800원</span></li>
+    <li class="item"><a href="/products/12346">삼성 무선 청소기</a><span>41,500원</span></li>
+  </ul>
+</body>
+</html>
+"""
+
+
+def test_shopping_home_with_header_login_link_is_not_login_page():
+    """쇼핑 홈에는 늘 '로그인(nid.naver.com)' 링크가 있지만 홈은 로그인 화면이 아니다."""
+    assert "nid.naver.com" in SHOPPING_HOME
+    assert naver_shopping.looks_like_login_page(SHOPPING_HOME) is False
+    assert naver_shopping.detect_block(SHOPPING_HOME) is None
+
+
+def test_new_search_dom_with_login_link_is_not_login_page():
+    """개편된 검색 결과 DOM(productTitle·/catalog/ 없음)도 로그인 화면으로 오판하지 않는다."""
+    assert "productTitle" not in NEW_DOM_RESULTS
+    assert "/catalog/" not in NEW_DOM_RESULTS
+    assert naver_shopping.looks_like_login_page(NEW_DOM_RESULTS) is False
+    assert naver_shopping.detect_block(NEW_DOM_RESULTS) is None
+
+
+def test_unreadable_page_error_shows_page_title():
+    """어느 화면에 머물렀는지 바로 알 수 있게 오류 메시지에 페이지 제목을 담는다."""
+    with pytest.raises(naver_shopping.NaverShoppingParseError) as caught:
+        naver_shopping.parse_search_html(SHOPPING_HOME)
+    message = str(caught.value)
+    assert "네이버 쇼핑" in message
+    assert "지금 페이지 제목" in message
+
+
+def test_unreadable_page_error_title_is_shortened():
+    long_title = "무선 청소기 검색 결과 " * 8
+    html = f"<html><head><title>{long_title}</title></head><body><p>{'결과 화면 ' * 120}</p></body></html>"
+
+    title = naver_shopping.page_title(html)
+    assert len(title) <= 40
+    assert title.endswith("…")
+
+    with pytest.raises(naver_shopping.NaverShoppingParseError) as caught:
+        naver_shopping.parse_search_html(html)
+    assert title in str(caught.value)
+
+
+def test_error_without_title_has_no_empty_quotes():
+    with pytest.raises(naver_shopping.NaverShoppingParseError) as caught:
+        naver_shopping.parse_search_html("<html><body><p>그냥 빈 페이지</p></body></html>")
+    assert "지금 페이지 제목" not in str(caught.value)
+
+
+def test_login_page_detected_by_nid_login_form():
+    html = (
+        '<html><head><title>네이버</title></head><body>'
+        '<form id="frmNIDLogin" action="https://nid.naver.com/nidlogin.login"></form>'
+        "</body></html>"
+    )
+    assert naver_shopping.looks_like_login_page(html) is True
+    assert naver_shopping.detect_block(html) == naver_shopping.LOGIN_REQUIRED_MESSAGE
+
+
+def test_login_title_without_naver_word_is_detected():
+    assert naver_shopping.looks_like_login_page("<html><head><title>로그인</title></head><body></body></html>") is True
+    assert naver_shopping.looks_like_login_page("<html><head><title>Sign in - NAVER</title></head><body></body></html>") is True
+
+
+def test_page_with_products_is_not_login_even_if_title_mentions_login(fixture_html):
+    """상품 데이터가 있으면 제목에 '로그인' 글자가 섞여도 결과를 쓴다(로그인 안내가 섞인 경우)."""
+    html = fixture_html("naver_next_data.html").replace(
+        "무선 청소기 : 네이버 쇼핑", "로그인 후 무선 청소기 : 네이버 쇼핑"
+    )
+    assert "로그인" in naver_shopping.page_title(html)
+    assert naver_shopping.looks_like_login_page(html) is False
+
+
+def test_shopping_page_title_with_search_word_is_not_login():
+    html = (
+        '<html><head><title>무선 청소기 : 네이버 쇼핑</title></head><body>'
+        '<a href="https://nid.naver.com/nidlogin.login">로그인</a></body></html>'
+    )
+    assert naver_shopping.looks_like_login_page(html) is False
+
