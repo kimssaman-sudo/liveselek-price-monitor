@@ -132,7 +132,11 @@ def open_login_window(
 
 # ------------------------------------------------------------------ 별도 프로세스 본체
 def run(profile_dir: str) -> int:
-    """보이는 크롬 창을 띄우고, 사용자가 닫을 때까지 기다린다(별도 프로세스에서 실행)."""
+    """보이는 크롬 창을 띄우고, 사용자가 닫을 때까지 기다린다(별도 프로세스에서 실행).
+
+    점검용 브라우저(PageFetcher)와 같은 방식 — 설치된 실제 크롬을 자동화 플래그 없이 띄워 CDP 로 붙는다.
+    설치된 크롬이 없을 때만 Playwright 내장 크로미움으로 폴백한다(이때도 자동화 플래그는 빼 낸다).
+    """
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -141,29 +145,45 @@ def run(profile_dir: str) -> int:
 
     errors: list[str] = []
     with sync_playwright() as pw:
+        session = None
         context = None
-        for options in ({"channel": "chrome"}, {"channel": "chromium"}, {}, {"channel": "msedge"}):
-            try:
-                context = pw.chromium.launch_persistent_context(
-                    profile_dir,
-                    headless=False,
-                    no_viewport=True,
-                    args=[
-                        "--start-maximized",
-                        "--disable-blink-features=AutomationControlled",
-                        "--no-first-run",
-                        "--no-default-browser-check",
-                    ],
-                    **options,
-                )
-                break
-            except Exception as exc:  # 프로필 잠김·브라우저 미설치 등
-                detail = str(exc).strip()
-                errors.append(f"{options.get('channel') or '기본'}: {(detail.splitlines() or [''])[0][:200]}")
-                context = None
-                if browser_module.profile_locked(detail):
-                    print(browser_module.PROFILE_LOCK_MESSAGE, flush=True)
-                    break  # 프로필 문제는 다른 브라우저로 바꿔도 같다
+        try:
+            session = browser_module.start_real_chrome(
+                pw, profile_dir, headless=False, extra_args=("--start-maximized",)
+            )
+        except browser_module.ChromeStartError as exc:
+            if exc.locked:
+                print(browser_module.PROFILE_LOCK_MESSAGE, flush=True)
+                return 1
+            errors.append(f"설치된 크롬(CDP): {exc}")
+        if session is not None:
+            context = session.context
+
+        if context is None:
+            for options in ({"channel": "chrome"}, {"channel": "chromium"}, {}, {"channel": "msedge"}):
+                try:
+                    context = pw.chromium.launch_persistent_context(
+                        profile_dir,
+                        headless=False,
+                        no_viewport=True,
+                        args=[
+                            "--start-maximized",
+                            "--disable-blink-features=AutomationControlled",
+                            "--no-first-run",
+                            "--no-default-browser-check",
+                        ],
+                        ignore_default_args=list(browser_module.AUTOMATION_FLAGS),
+                        **options,
+                    )
+                    break
+                except Exception as exc:  # 프로필 잠김·브라우저 미설치 등
+                    detail = str(exc).strip()
+                    errors.append(f"{options.get('channel') or '기본'}: {(detail.splitlines() or [''])[0][:200]}")
+                    context = None
+                    if browser_module.profile_locked(detail):
+                        print(browser_module.PROFILE_LOCK_MESSAGE, flush=True)
+                        return 1  # 프로필 문제는 다른 브라우저로 바꿔도 같다
+
         if context is None:
             print("로그인 창을 열지 못했습니다.", flush=True)
             for line in errors:
@@ -180,10 +200,19 @@ def run(profile_dir: str) -> int:
 
         print("로그인 창이 열렸습니다. 로그인을 마친 뒤 창을 닫아 주세요.", flush=True)
         try:
-            context.wait_for_event("close", timeout=0)  # 사용자가 창을 닫을 때까지
+            if session is not None:
+                # 창을 닫으면 크롬 프로세스가 끝나고 연결이 끊긴다
+                session.browser.wait_for_event("disconnected", timeout=0)
+            else:
+                context.wait_for_event("close", timeout=0)  # 사용자가 창을 닫을 때까지
         except Exception:
             pass
         finally:
+            if session is not None:
+                try:
+                    session.quit()
+                except Exception:
+                    pass
             try:
                 context.close()
             except Exception:

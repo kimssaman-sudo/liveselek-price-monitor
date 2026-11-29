@@ -44,6 +44,8 @@ class RunContext:
             fetcher = browser_module.PageFetcher(
                 headless=bool(cfg.get("headless", True)),
                 timeout_ms=int(float(cfg.get("timeout_seconds", 45)) * 1000),
+                real_chrome=bool(cfg.get("real_chrome", True)),
+                warmup=bool(cfg.get("warmup", True)),
             )
             try:
                 fetcher.start()

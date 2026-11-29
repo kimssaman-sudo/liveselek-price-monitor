@@ -98,6 +98,8 @@ def init_setting_state(settings: dict) -> None:
         "cp_enabled": bool(settings["coupang"].get("enabled", True)),
         "cp_max": int(settings["coupang"].get("max_items") or 20),
         "br_headless": not bool(browser.get("headless", True)),
+        "br_real_chrome": bool(browser.get("real_chrome", True)),
+        "br_warmup": bool(browser.get("warmup", True)),
         "br_timeout": int(float(browser.get("timeout_seconds", 45))),
         "tg_enabled": bool(telegram.get("enabled")),
         "tg_token": telegram.get("bot_token", ""),
@@ -132,6 +134,8 @@ def collect_settings_from_widgets(base: dict) -> dict:
     settings["browser"].update(
         {
             "headless": not bool(st.session_state["br_headless"]),
+            "real_chrome": bool(st.session_state["br_real_chrome"]),
+            "warmup": bool(st.session_state["br_warmup"]),
             "timeout_seconds": int(st.session_state["br_timeout"]),
         }
     )
@@ -211,7 +215,17 @@ with st.sidebar:
     st.checkbox(
         "브라우저 창 보이기 (막힐 때 켜 보세요)",
         key="br_headless",
-        help="차단이 잦으면 켜 두면 실제 사람처럼 보여 성공률이 올라갑니다. 대신 크롬 창이 잠깐 떠요.",
+        help="차단이 잦으면 켜 두면 실제 사람처럼 보여 성공률이 올라갑니다. 이 PC에 설치된 크롬을 자동화 표시 없이 띄웁니다(창이 잠깐 떠요).",
+    )
+    st.checkbox(
+        "설치된 크롬을 그대로 써서 접속 (권장)",
+        key="br_real_chrome",
+        help="이 PC의 크롬을 --no-sandbox·자동화 표시 없이 띄워 붙입니다. 크롬·엣지가 없으면 저절로 내장 브라우저로 넘어갑니다.",
+    )
+    st.checkbox(
+        "검색 전에 사이트 홈을 한 번 거치기 (권장)",
+        key="br_warmup",
+        help="네이버·쿠팡 검색 전에 홈에서 쿠키를 받아 차단을 줄입니다(한 회차에 한 번).",
     )
     st.slider("페이지 기다리는 시간(초)", 15, 90, step=5, key="br_timeout")
 

@@ -41,6 +41,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "timeout_seconds": 45,
         "delay_min": 3.0,
         "delay_max": 6.0,
+        #: 설치된 실제 크롬을 자동화 플래그 없이 띄워 붙는다(쿠팡·네이버 차단 완화).
+        "real_chrome": True,
+        #: 검색 전에 사이트 홈을 한 번 거쳐 쿠키를 받는다.
+        "warmup": True,
     },
     "coupang": {"enabled": True, "max_items": 20},
     "alerts": {

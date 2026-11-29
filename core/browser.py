@@ -1,10 +1,15 @@
-"""Playwright 브라우저로 페이지 HTML 을 가져오는 도구.
+"""설치된 실제 크롬(CDP)으로 페이지 HTML 을 가져오는 도구.
 
 쿠팡·네이버 쇼핑은 프로그램이 그냥 접속하면 막는 경우가 많고, 요즘은 **로그인을 요구**하기도 한다.
 그래서
+- 이 PC에 설치된 **진짜 크롬**을 `--remote-debugging-port` 만 주고 직접 띄운 뒤(자동화 플래그 없이)
+  Playwright 는 그 크롬에 `connect_over_cdp` 로 붙기만 한다 → `--no-sandbox` 경고 배너와
+  Playwright 자동화 지문이 사라진다(쿠팡 Akamai·네이버 쇼핑 차단 완화).
+- 설치된 크롬/엣지를 못 찾았을 때만 Playwright 내장 크로미움을 쓴다. 이때도 기본 인자에서
+  `--enable-automation`, `--no-sandbox` 를 빼 낸다(`ignore_default_args`).
 - 실제 크롬과 같은 **영구 프로필**(data/browser_profile)을 쓴다 → 한 번 로그인하면 쿠키·세션이 남아 다음 점검 때도 유지된다
 - 헤더·User-Agent 를 인위적으로 바꾸지 않고 크롬 기본 값을 그대로 쓴다 → 봇 탐지를 줄인다
-- 자동화 티가 나는 표시(navigator.webdriver)만 지운다
+- 검색 페이지로 바로 들어가지 않고 사이트 홈을 한 번 거쳐 쿠키를 받은 뒤 검색한다(한 회차에 한 번)
 - 한 번 띄운 브라우저를 점검 한 회차 동안 재사용한다
 
 주의: 프로필 하나를 두 프로그램이 동시에 쓸 수는 없다.
@@ -16,8 +21,15 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import socket
+import subprocess
+import sys
 import time
+import urllib.request
 from pathlib import Path
+from urllib.parse import urlparse
 
 from . import paths
 
@@ -25,6 +37,15 @@ BLOCK_STATUS = {403, 418, 429, 430, 999}
 
 #: 기본 대기 시간. 네이버 쇼핑·쿠팡은 화면을 자바스크립트로 그리므로(CSR) 조금 넉넉히 기다린다.
 DEFAULT_SETTLE_MS = 2500
+
+#: 사이트 홈 주소 — 검색 페이지로 바로 들어가지 않고 한 번 거쳐 쿠키를 받는다(차단 완화).
+WARMUP_URLS = (
+    ("search.shopping.naver.com", "https://www.naver.com"),
+    ("coupang.com", "https://www.coupang.com"),
+)
+
+#: 자동화 표시로 읽히는 플래그. 실제 크롬을 띄울 때는 절대 넘기지 않는다.
+AUTOMATION_FLAGS = ("--no-sandbox", "--enable-automation")
 
 #: 프로필이 이미 다른 창에 잠겨 있을 때 크롬이 남기는 문구들.
 _PROFILE_LOCK_HINTS = (
@@ -34,6 +55,7 @@ _PROFILE_LOCK_HINTS = (
     "already in use",
     "user data directory",
     "user_data_dir",
+    "profile appears to be",
     "profile is already",
     "다른 프로세스",
 )
@@ -51,6 +73,14 @@ class BrowserUnavailable(BrowserError):
     """브라우저 자체를 띄우지 못했을 때(설치 문제 등)."""
 
 
+class ChromeStartError(BrowserError):
+    """설치된 크롬을 띄우거나 CDP 로 붙이지 못했을 때(Playwright 폴백 신호)."""
+
+    def __init__(self, message: str, locked: bool = False):
+        super().__init__(message)
+        self.locked = bool(locked)
+
+
 def profile_locked(message: str) -> bool:
     """오류 문구가 '프로필이 이미 쓰이고 있음'을 뜻하는지."""
     lowered = str(message or "").lower()
@@ -63,6 +93,250 @@ PROFILE_LOCK_MESSAGE = (
 )
 
 
+# ---------------------------------------------------------------- 크롬 실행 파일 찾기
+def chrome_candidates() -> list[Path]:
+    """이 PC에서 찾아볼 크롬·엣지 실행 파일 경로 후보(순서대로).
+
+    `LIVESELEK_CHROME_PATH` 환경변수를 넣어 두면 그 경로를 가장 먼저 본다.
+    """
+    candidates: list[Path] = []
+    override = os.environ.get("LIVESELEK_CHROME_PATH", "").strip().strip('"')
+    if override:
+        candidates.append(Path(override))
+
+    if sys.platform.startswith("win"):
+        for base in (
+            os.environ.get("PROGRAMFILES"),
+            os.environ.get("PROGRAMW6432"),
+            os.environ.get("PROGRAMFILES(X86)"),
+            os.environ.get("LOCALAPPDATA"),
+        ):
+            if not base:
+                continue
+            candidates.append(Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe")
+            candidates.append(Path(base) / "Microsoft" / "Edge" / "Application" / "msedge.exe")
+    elif sys.platform == "darwin":
+        candidates += [
+            Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            Path.home() / "Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        ]
+    else:
+        for name in (
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+            "microsoft-edge",
+            "microsoft-edge-stable",
+        ):
+            found = shutil.which(name)
+            if found:
+                candidates.append(Path(found))
+        candidates += [
+            Path("/usr/bin/google-chrome"),
+            Path("/usr/bin/google-chrome-stable"),
+            Path("/opt/google/chrome/chrome"),
+            Path("/snap/bin/chromium"),
+        ]
+    return candidates
+
+
+def find_chrome_executable() -> str | None:
+    """설치된 크롬(없으면 엣지) 실행 파일 경로. 없으면 None."""
+    for path in chrome_candidates():
+        try:
+            if path.is_file():
+                return str(path)
+        except OSError:  # 권한·깨진 경로는 건너린다
+            continue
+    return None
+
+
+# ---------------------------------------------------------------- 순수 크롬 띄우기
+def find_free_port() -> int:
+    """로컬에서 비어 있는 TCP 포트 하나(크롬 원격 디버깅용)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def cdp_launch_args(
+    executable: str | Path,
+    port: int,
+    profile_dir: str | Path,
+    headless: bool = True,
+    extra: tuple[str, ...] | list[str] = (),
+) -> list[str]:
+    """순수 크롬을 띄우는 명령줄. 자동화 플래그(--no-sandbox·--enable-automation)는 넣지 않는다."""
+    args = [
+        str(executable),
+        f"--remote-debugging-port={int(port)}",
+        f"--user-data-dir={Path(profile_dir)}",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    if headless:
+        args.append("--headless=new")
+    args.extend(str(part) for part in extra)
+    return args
+
+
+def wait_for_debug_endpoint(port: int, proc=None, timeout: float = 20.0, interval: float = 0.25) -> bool:
+    """크롬의 원격 디버깅 포트가 열릴 때까지 기다린다. 크롬이 먼저 죽으면 False."""
+    deadline = time.time() + max(0.5, float(timeout))
+    url = f"http://127.0.0.1:{int(port)}/json/version"
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=1) as response:
+                response.read(200)
+            return True
+        except Exception:
+            pass
+        if proc is not None:
+            try:
+                if proc.poll() is not None:  # 크롬이 바로 꺼졌다(프로필 잠김 등)
+                    return False
+            except Exception:
+                pass
+        time.sleep(interval)
+    return False
+
+
+def _stop_process(proc, timeout: float = 5.0) -> str:
+    """프로세스를 종료하고 남은 오류 출력을 돌려준다."""
+    if proc is None:
+        return ""
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=timeout)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            pass
+    stream = getattr(proc, "stderr", None)
+    if stream is None:
+        return ""
+    try:
+        data = stream.read() or b""
+    except Exception:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", "replace")
+    return str(data)
+
+
+class ChromeSession:
+    """설치된 크롬을 자동화 플래그 없이 띄워 CDP 로 붙은 결과(프로세스·연결·문맥)."""
+
+    def __init__(self, proc, browser, context, port: int, executable: str):
+        self.proc = proc
+        self.browser = browser
+        self.context = context
+        self.port = int(port)
+        self.executable = str(executable)
+
+    def quit(self) -> None:
+        """크롬을 정상 종료한다(쿠키 저장). 안 되면 프로세스를 종료한다."""
+        try:
+            session = self.browser.new_browser_cdp_session()
+            session.send("Browser.close")
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout=5)
+        except Exception:
+            _stop_process(self.proc)
+        try:
+            self.browser.close()  # 연결만 끊는다(이미 꺼졌으면 예외는 무시)
+        except Exception:
+            pass
+
+
+def start_real_chrome(
+    pw,
+    profile_dir: str | Path,
+    headless: bool = True,
+    chrome_path: str | None = None,
+    start_timeout: float = 20.0,
+    extra_args: tuple[str, ...] | list[str] = (),
+) -> ChromeSession:
+    """설치된 크롬을 Playwright 없이 직접 띄우고 CDP 로 붙는다.
+
+    실패하면 ChromeStartError. 크롬 실행 파일이 없거나, 프로필이 잠겼거나, 포트가 열리지 않았을 때다.
+    (프로필 잠김은 exc.locked 로 구분해 부르는 쪽이 '창을 닫아 주세요' 안내를 할 수 있게 한다.)
+    """
+    executable = chrome_path or find_chrome_executable()
+    if not executable:
+        raise ChromeStartError("이 PC에서 크롬(또는 엣지) 실행 파일을 찾지 못했습니다.")
+
+    profile = Path(profile_dir)
+    try:
+        profile.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ChromeStartError(f"브라우저 프로필 폴더를 만들지 못했습니다: {exc}") from exc
+
+    port = find_free_port()
+    args = cdp_launch_args(executable, port, profile, headless=headless, extra=extra_args)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # 윈도우에서 검은 콘솔 창이 함께 뜨지 않게
+    try:
+        proc = subprocess.Popen(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            creationflags=flags,
+        )
+    except OSError as exc:
+        raise ChromeStartError(f"크롬을 실행하지 못했습니다: {exc}") from exc
+
+    if not wait_for_debug_endpoint(port, proc, start_timeout):
+        detail = _stop_process(proc)
+        first = ""
+        for line in reversed(detail.strip().splitlines()):
+            if line.strip():
+                first = line.strip()[:200]
+                break
+        raise ChromeStartError(first or "크롬이 원격 디버깅 포트를 열지 못했습니다.", locked=profile_locked(detail))
+
+    try:
+        browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
+    except Exception as exc:
+        _stop_process(proc)
+        raise ChromeStartError(f"크롬에 연결하지 못했습니다: {exc}") from exc
+
+    try:
+        contexts = list(browser.contexts)
+    except Exception:
+        contexts = []
+    context = contexts[0] if contexts else browser.new_context()
+    return ChromeSession(proc, browser, context, port, str(executable))
+
+
+# ---------------------------------------------------------------- 워밍업
+def warmup_url_for(url: str) -> str | None:
+    """검색 주소에 대응하는 사이트 홈 주소. 홈이 필요 없는 주소면 None."""
+    try:
+        host = (urlparse(str(url)).hostname or "").lower()
+    except ValueError:
+        return None
+    if not host:
+        return None
+    for suffix, home in WARMUP_URLS:
+        if host == suffix or host.endswith("." + suffix) or host.endswith(suffix):
+            return home
+    return None
+
+
 class PageFetcher:
     """점검 한 회차 동안 브라우저 하나를 열어 두고 여러 페이지를 읽는다."""
 
@@ -72,6 +346,10 @@ class PageFetcher:
         timeout_ms: int = 45000,
         user_agent: str | None = None,
         profile_dir: str | Path | None = None,
+        real_chrome: bool = True,
+        warmup: bool = True,
+        chrome_path: str | None = None,
+        start_timeout: float = 20.0,
     ):
         self.headless = bool(headless)
         self.timeout_ms = int(timeout_ms)
@@ -79,10 +357,18 @@ class PageFetcher:
         self.user_agent = user_agent or None
         #: None 이면 paths.browser_profile_dir() — 시작할 때 정한다(테스트·백업 위치 변경 반영).
         self.profile_dir = Path(profile_dir) if profile_dir else None
+        #: True 면 설치된 실제 크롬을 CDP 로 붙여 쓴다(자동화 플래그·지문 없음). 없으면 Playwright 크로미움.
+        self.real_chrome = bool(real_chrome)
+        #: True 면 네이버·쿠팡 검색 전에 사이트 홈을 한 번 거쳐 쿠키를 받는다.
+        self.warmup = bool(warmup)
+        self.chrome_path = str(chrome_path) if chrome_path else None
+        self.start_timeout = float(start_timeout)
         self._pw = None
         self._browser = None
         self._context = None
         self._page = None
+        self._session: ChromeSession | None = None
+        self._warmed: set[str] = set()
         self.launch_note = ""
 
     # ------------------------------------------------------------ 수명 관리
@@ -118,7 +404,34 @@ class PageFetcher:
             self.close()
             raise BrowserUnavailable(f"브라우저 프로필 폴더를 만들지 못했습니다: {exc}") from exc
 
-        errors: list[str] = []
+        notes: list[str] = []
+        if self.real_chrome:
+            try:
+                session = start_real_chrome(
+                    self._pw,
+                    profile,
+                    headless=self.headless,
+                    chrome_path=self.chrome_path,
+                    start_timeout=self.start_timeout,
+                )
+            except ChromeStartError as exc:
+                if exc.locked:  # 다른 창이 같은 프로필을 쓰는 중 — 브라우저를 바꿔도 같다
+                    self.close()
+                    raise BrowserUnavailable(PROFILE_LOCK_MESSAGE) from exc
+                notes.append(str(exc))
+            else:
+                self._session = session
+                self._context = session.context
+                self.launch_note = f"설치된 크롬(CDP): {Path(session.executable).name}"
+
+        if self._context is None:
+            self._launch_with_playwright(notes)
+
+        self._prepare_page()
+
+    def _launch_with_playwright(self, notes: list[str]) -> None:
+        """실제 크롬을 못 쓸 때의 폴백 — 내장 크로미움(자동화 플래그 제거)."""
+        errors: list[str] = list(notes)
         locked = False
         for options in ({"channel": "chrome"}, {"channel": "chromium"}, {}, {"channel": "msedge"}):
             kwargs = {
@@ -128,6 +441,8 @@ class PageFetcher:
                     "--no-first-run",
                     "--no-default-browser-check",
                 ],
+                # Playwright 기본 인자에 들어 있는 자동화 표시를 빼 낸다(경고 배너·봇 지문 방지).
+                "ignore_default_args": list(AUTOMATION_FLAGS),
                 "locale": "ko-KR",
                 "timezone_id": "Asia/Seoul",
                 "viewport": {"width": 1366, "height": 900},
@@ -136,9 +451,9 @@ class PageFetcher:
                 kwargs["user_agent"] = self.user_agent
             # extra_http_headers 는 일부러 넣지 않는다 — 크롬 기본 헤더가 더 자연스럽다.
             try:
-                self._context = self._pw.chromium.launch_persistent_context(str(profile), **kwargs, **options)
-                if options.get("channel"):
-                    self.launch_note = f"{options['channel']} 브라우저 사용"
+                self._context = self._pw.chromium.launch_persistent_context(str(self.profile_path()), **kwargs, **options)
+                channel = options.get("channel")
+                self.launch_note = f"{channel} 브라우저(자동화 플래그 제거)" if channel else "내장 크로미움(자동화 플래그 제거)"
                 break
             except Exception as exc:  # 설치된 브라우저가 없거나 프로필이 잠겨 있으면
                 detail = str(exc).strip()
@@ -162,6 +477,7 @@ class PageFetcher:
         except Exception:  # 영구 프로필 문맥은 browser 객체가 없을 수 있다
             self._browser = None
 
+    def _prepare_page(self) -> None:
         try:
             self._context.add_init_script(
                 "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
@@ -176,8 +492,32 @@ class PageFetcher:
             pages = []
         self._page = pages[0] if pages else self._context.new_page()
         self._page.set_default_timeout(self.timeout_ms)
+        self._hide_headless_user_agent()
+
+    def _hide_headless_user_agent(self) -> None:
+        """headless 크롬의 User-Agent 에 'HeadlessChrome' 이 남으면 실제 크롬 값으로 바꾼다."""
+        if not self.headless:
+            return
+        try:
+            ua = self._page.evaluate("navigator.userAgent")
+        except Exception:
+            return
+        if not isinstance(ua, str) or "HeadlessChrome" not in ua:
+            return
+        try:
+            session = self._context.new_cdp_session(self._page)
+            session.send("Emulation.setUserAgentOverride", {"userAgent": ua.replace("HeadlessChrome", "Chrome")})
+        except Exception:
+            pass
 
     def close(self) -> None:
+        session = self._session
+        if session is not None:
+            try:
+                session.quit()  # CDP 로 띄운 크롬 프로세스까지 정상 종료(쿠키 저장)
+            except Exception:
+                pass
+            self._session = None
         if self._context is not None:
             try:
                 self._context.close()  # 프로필 문맥을 닫으면 그 안의 브라우저도 함께 닫힌다
@@ -205,15 +545,24 @@ class PageFetcher:
     ) -> str:
         """페이지 HTML 을 돌려준다. 차단·시간 초과는 BrowserError 로 알린다.
 
+        첫 방문이면 사이트 홈을 한 번 거쳐 쿠키를 받고(워밍업), 그래도 막히면 한 번 더 시도한다.
         settle_ms 만큼 기다린 뒤 한 번 스크롤해 화면 아래쪽 상품까지 그려지게 하고, 다시 조금 기다린다.
         """
         self.start()
-        try:
-            response = self._page.goto(url, wait_until="domcontentloaded", timeout=self.timeout_ms)
-        except Exception as exc:
-            raise BrowserError(f"페이지를 열지 못했습니다({type(exc).__name__}). 인터넷 연결을 확인해 주세요.") from exc
 
+        home = self._take_warmup(url)
+        if home:
+            self._open_quietly(home, settle_ms)
+
+        response = self._navigate(url)
         status = getattr(response, "status", None) if response else None
+        if status in BLOCK_STATUS and self.warmup:
+            again = warmup_url_for(url)
+            if again:  # 홈을 거쳐 쿠키를 받은 뒤 한 번만 다시 시도한다
+                self._open_quietly(again, settle_ms)
+                response = self._navigate(url)
+                status = getattr(response, "status", None) if response else None
+
         if status in BLOCK_STATUS:
             raise BrowserBlocked(
                 f"사이트가 자동 접속을 막았습니다(HTTP {status}). 잠시 뒤 다시 시도하거나 "
@@ -252,6 +601,30 @@ class PageFetcher:
         if len(content) < 500:
             raise BrowserBlocked("페이지 내용이 거의 비어 있습니다(차단되었을 수 있습니다).")
         return content
+
+    def _navigate(self, url: str):
+        try:
+            return self._page.goto(url, wait_until="domcontentloaded", timeout=self.timeout_ms)
+        except Exception as exc:
+            raise BrowserError(f"페이지를 열지 못했습니다({type(exc).__name__}). 인터넷 연결을 확인해 주세요.") from exc
+
+    def _take_warmup(self, url: str) -> str | None:
+        """이번 회차에 아직 안 들른 사이트면 홈 주소를 돌려주고 '들렀음'으로 표시한다."""
+        if not self.warmup:
+            return None
+        home = warmup_url_for(url)
+        if not home or home in self._warmed:
+            return None
+        self._warmed.add(home)
+        return home
+
+    def _open_quietly(self, url: str, settle_ms: int = DEFAULT_SETTLE_MS) -> None:
+        """워밍업용 방문 — 실패해도 원래 하려던 일을 막지 않는다."""
+        try:
+            self._page.goto(url, wait_until="domcontentloaded", timeout=min(self.timeout_ms, 20000))
+        except Exception:
+            return
+        self._wait(min(1200, settle_ms or 800))
 
     def _wait(self, ms: int) -> None:
         try:
