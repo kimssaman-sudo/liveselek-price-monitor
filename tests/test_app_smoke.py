@@ -399,6 +399,43 @@ def test_products_tab_toggle_and_single_check(app_test, monkeypatch):
     assert calls.get("pid") == ["p1"]
 
 
+def test_products_tab_search_keyword_match_checkbox(app_test):
+    """상품 등록·수정 화면에서 '검색어 일치' 체크박스를 끄고 저장하면 상품에 반영된다."""
+    from core import storage
+
+    _seed_products({"id": "p1", "name": "카이스 시티트럭 4종 세트", "keyword": "카이스 시티트럭", "our_price": 19800})
+    app_test.run()
+    assert not app_test.exception
+
+    label = "상품명에 검색 키워드가 그대로 들어간 것만 보기"
+    box = app_test.checkbox(key="edit_p1_match")
+    assert str(box.label) == label
+    assert box.value is True                      # 기본값은 켜짐(기존 상품도 켜짐)
+
+    box.set_value(False)
+    submits = [button for button in app_test.button if str(button.label) == "수정 저장"]
+    assert submits, "수정 저장 단추를 찾지 못했습니다."
+    submits[0].click().run()
+
+    assert not app_test.exception
+    assert storage.find_product("p1")["match_keyword"] is False
+
+
+def test_quick_add_turns_keyword_match_on(app_test):
+    from core import storage
+
+    app_test.run()
+    app_test.text_input(key="q_name").set_value("카이스 시티트럭 4종 세트")
+    app_test.number_input(key="q_price").set_value(19800)
+    submits = [button for button in app_test.button if str(button.label) == "등록"]
+    submits[0].click().run()
+
+    assert not app_test.exception
+    product = storage.load_products()[0]
+    assert product["match_keyword"] is True
+    assert product["keyword"] == "카이스 시티트럭 4종 세트"
+
+
 def test_history_tab_has_filters_and_csv(app_test):
     from core import storage
 

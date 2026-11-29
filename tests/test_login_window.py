@@ -1,6 +1,6 @@
 """core/login_window.py — '네이버·쿠팡 로그인 창 열기' 확인.
 
-진짜 크롬 창은 띄우지 않는다. 별도 프로세스를 띄우는 부분만 가짜로 바꿔
+진짜 크롬 창은 띄우지 않는다. 별도 프로세스를 띄우는 부분과 크롬 실행 부분만 가짜로 바꿔
 '무엇을 실행하는지'와 '실패했을 때 무슨 안내를 하는지'를 본다.
 """
 
@@ -21,6 +21,7 @@ class FakeProc:
         self.pid = pid
         self.killed = False
         self.terminated = False
+        self.waited = False
 
     def poll(self):
         return self.returncode
@@ -37,6 +38,22 @@ class FakeProc:
     def wait(self, timeout=None):
         if self.returncode is None:
             raise subprocess.TimeoutExpired("chrome", timeout)
+        return self.returncode
+
+
+class FakeChromeProc:
+    """로그인 창용 가짜 크롬 프로세스 — wait() 는 사용자가 창을 닫았다고 보고 끝난다."""
+
+    def __init__(self, returncode=0, pid=9911):
+        self.returncode = returncode
+        self.pid = pid
+        self.waited = False
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        self.waited = True
         return self.returncode
 
 
@@ -57,6 +74,7 @@ def test_login_targets_are_naver_and_coupang():
     urls = [url for url, _ in login_window.LOGIN_URLS]
     assert any("nid.naver.com/nidlogin.login" in url for url in urls)
     assert any("coupang.com" in url for url in urls)
+    assert login_window.LOGIN_TABS == tuple(urls)
 
 
 def test_open_login_window_starts_subprocess(monkeypatch):
@@ -96,7 +114,7 @@ def test_open_login_window_explains_profile_lock(monkeypatch):
 
 def test_open_login_window_explains_missing_browser(monkeypatch):
     def fake_popen(command, **kwargs):
-        kwargs["stdout"].write("Executable doesn't exist. Please run playwright install\n")
+        kwargs["stdout"].write("이 PC에서 크롬(또는 엣지)을 찾지 못했습니다. 1_처음설치.bat 을 실행해 주세요.\n")
         return FakeProc(returncode=2)
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
@@ -120,11 +138,7 @@ def test_open_login_window_reports_popen_error(monkeypatch):
     [
         ("ProcessSingleton error", "이미 같은 프로필"),
         ("User Data Directory is already in use", "이미 같은 프로필"),
-        ("playwright install 해 주세요", "1_처음설치.bat"),
-        (
-            "It looks like you are using Playwright Sync API inside the asyncio loop.",
-            "프로그램을 다시 실행한 뒤 한 번만 다시 눌러 주세요",
-        ),
+        ("이 PC에서 크롬(또는 엣지)을 찾지 못했습니다", "1_처음설치.bat"),
         ("", "로그인 창을 열지 못했습니다"),
     ],
 )
@@ -150,173 +164,89 @@ def test_script_imports_as_standalone_file():
 
 
 # ---------------------------------------------------------------- 별도 프로세스 본체(run)
-class FakePage:
-    def __init__(self):
-        self.goto_urls = []
-
-    def goto(self, url, wait_until=None, timeout=None):
-        self.goto_urls.append(url)
-
-
-class FakeContext:
-    def __init__(self):
-        self.pages = [FakePage()]
-        self.waited = None
-        self.closed = False
-
-    def new_page(self):
-        page = FakePage()
-        self.pages.append(page)
-        return page
-
-    def wait_for_event(self, event, timeout=None):
-        self.waited = (event, timeout)
-
-    def close(self):
-        self.closed = True
-
-
-class FakeChromium:
-    def __init__(self, context=None, errors=None):
-        self.context = context or FakeContext()
-        self.errors = list(errors or [])
-        self.calls = []
-
-    def launch_persistent_context(self, user_data_dir, **kwargs):
-        self.calls.append((user_data_dir, kwargs))
-        if self.errors:
-            raise Exception(self.errors.pop(0))
-        return self.context
-
-
-class FakePlaywright:
-    def __init__(self, chromium):
-        self.chromium = chromium
-
-
-class FakeManager:
-    def __init__(self, playwright):
-        self._playwright = playwright
-
-    def __enter__(self):
-        return self._playwright
-
-    def __exit__(self, *exc_info):
-        return False
-
-
-def _install_fake_playwright(monkeypatch, chromium):
-    import playwright.sync_api as sync_api
-
-    monkeypatch.setattr(sync_api, "sync_playwright", lambda: FakeManager(FakePlaywright(chromium)))
-    return chromium
-
-
-class FakeCDPSession:
-    def __init__(self, browser):
-        self.browser = browser
-
-    def send(self, method, params=None):
-        self.browser.cdp_messages.append((method, params))
-        if method == "Browser.close" and self.browser.proc is not None:
-            self.browser.proc.returncode = 0
-        return {}
-
-
-class FakeCDPBrowser:
-    """connect_over_cdp 로 붙은 실제 크롬(가짜)."""
-
-    def __init__(self, context, proc=None):
-        self.contexts = [context]
-        self.proc = proc
-        self.cdp_messages = []
-        self.waited = None
-        self.closed = False
-
-    def new_browser_cdp_session(self):
-        return FakeCDPSession(self)
-
-    def wait_for_event(self, event, timeout=None):
-        self.waited = (event, timeout)
-
-    def close(self):
-        self.closed = True
-
-
-def test_run_opens_both_tabs_in_visible_window(monkeypatch, capsys):
-    context = FakeContext()
-    chromium = _install_fake_playwright(monkeypatch, FakeChromium(context=context))
-    # 이 PC에 설치된 크롬이 없는 상황 → 폴백 경로
-    monkeypatch.setattr(browser_module, "find_chrome_executable", lambda: None)
-
-    code = login_window.run("/tmp/프로필")
-
-    assert code == 0
-    user_data_dir, kwargs = chromium.calls[0]
-    assert user_data_dir == "/tmp/프로필"
-    assert kwargs["headless"] is False                    # 눈에 보이는 창
-    assert "--start-maximized" in kwargs["args"]
-    assert kwargs["ignore_default_args"] == ["--no-sandbox", "--enable-automation"]
-    opened = [url for page in context.pages for url in page.goto_urls]
-    assert "https://nid.naver.com/nidlogin.login" in opened
-    assert "https://www.coupang.com" in opened
-    assert context.waited == ("close", 0)                 # 사용자가 닫을 때까지 기다린다(시간 제한 없음)
-    assert context.closed is True
-    assert "로그인을 마친 뒤 창을 닫아" in capsys.readouterr().out
-
-
-def test_run_uses_real_chrome_cdp_without_automation_flags(monkeypatch, capsys):
-    context = FakeContext()
-    proc = FakeProc()
-    cdp_browser = FakeCDPBrowser(context, proc=proc)
-    session = browser_module.ChromeSession(proc, cdp_browser, context, 9222, "/opt/chrome/chrome.exe")
+def _fake_launcher(monkeypatch, proc=None, error=None):
+    """find_chrome_executable·launch_chrome_process 를 가짜로 바꾸고 넘긴 인자를 기록한다."""
     calls = {}
+    proc = proc or FakeChromeProc()
 
-    def fake_start(pw, profile_dir, headless=True, chrome_path=None, start_timeout=20.0, extra_args=()):
-        calls.update(profile_dir=profile_dir, headless=headless, extra_args=tuple(extra_args))
-        return session
+    def fake_launch(executable, profile_dir, headless=True, start_timeout=20.0, extra_args=()):
+        calls.update(
+            executable=executable,
+            profile_dir=profile_dir,
+            headless=headless,
+            extra_args=tuple(extra_args),
+        )
+        if error is not None:
+            raise error
+        return proc, 9222
 
-    chromium = _install_fake_playwright(monkeypatch, FakeChromium(context=FakeContext()))
-    monkeypatch.setattr(browser_module, "start_real_chrome", fake_start)
+    monkeypatch.setattr(browser_module, "find_chrome_executable", lambda: "/opt/chrome/chrome")
+    monkeypatch.setattr(browser_module, "launch_chrome_process", fake_launch)
+    return calls, proc
+
+
+def test_run_opens_login_tabs_in_pure_chrome(monkeypatch, capsys):
+    calls, proc = _fake_launcher(monkeypatch)
 
     code = login_window.run("/tmp/프로필")
 
     assert code == 0
-    assert calls == {"profile_dir": "/tmp/프로필", "headless": False, "extra_args": ("--start-maximized",)}
-    assert chromium.calls == []                            # Playwright 로 새로 띄우지 않는다
-    opened = [url for page in context.pages for url in page.goto_urls]
-    assert "https://nid.naver.com/nidlogin.login" in opened
-    assert "https://www.coupang.com" in opened
-    assert cdp_browser.waited == ("disconnected", 0)      # 창을 닫으면 크롬 프로세스가 끝난다
-    assert ("Browser.close", None) in cdp_browser.cdp_messages
-    assert proc.terminated is False
+    assert calls["executable"] == "/opt/chrome/chrome"
+    assert calls["profile_dir"] == "/tmp/프로필"
+    assert calls["headless"] is False                       # 눈에 보이는 창
+    assert "--start-maximized" in calls["extra_args"]
+    assert "--new-window" in calls["extra_args"]
+    for url in login_window.LOGIN_TABS:                      # 네이버 로그인·쿠팡 탭을 크롬에 넘긴다
+        assert url in calls["extra_args"]
+    # 자동화 지문이 되는 플래그는 넘기지 않는다
+    for flag in browser_module.AUTOMATION_FLAGS:
+        assert flag not in calls["extra_args"]
+    assert proc.waited is True                               # 사용자가 창을 닫을 때까지 기다린다
     assert "로그인을 마친 뒤 창을 닫아" in capsys.readouterr().out
 
 
-def test_run_stops_when_real_chrome_profile_is_locked(monkeypatch, capsys):
-    def fake_start(*args, **kwargs):
-        raise browser_module.ChromeStartError("ProcessSingleton: in use", locked=True)
+def test_run_never_touches_playwright(monkeypatch, capsys):
+    """로그인 창은 Playwright 없이 순수 크롬이어야 한다(봇 지문 제거)."""
+    _fake_launcher(monkeypatch)
+    login_window.run("/tmp/프로필")
 
-    monkeypatch.setattr(browser_module, "start_real_chrome", fake_start)
-    chromium = _install_fake_playwright(monkeypatch, FakeChromium())
+    source = login_window.SCRIPT_PATH.read_text(encoding="utf-8")
+    assert "sync_playwright" not in source
+    assert "connect_over_cdp" not in source
+    assert "launch_persistent_context" not in source
+
+
+def test_run_stops_when_profile_is_locked(monkeypatch, capsys):
+    _fake_launcher(
+        monkeypatch,
+        error=browser_module.ChromeStartError("ProcessSingleton: in use", locked=True),
+    )
 
     code = login_window.run("/tmp/프로필")
 
     assert code == 1
-    assert chromium.calls == []
     assert "이미 같은 프로필" in capsys.readouterr().out
 
 
-def test_run_stops_trying_when_profile_is_locked(monkeypatch, capsys):
-    chromium = _install_fake_playwright(
-        monkeypatch,
-        FakeChromium(errors=["ProcessSingleton: User Data Directory is already in use"] * 3),
-    )
-    monkeypatch.setattr(browser_module, "find_chrome_executable", lambda: None)
+def test_run_reports_other_chrome_start_failure(monkeypatch, capsys):
+    _fake_launcher(monkeypatch, error=browser_module.ChromeStartError("원격 디버깅 포트를 열지 못했습니다."))
 
     code = login_window.run("/tmp/프로필")
 
     assert code == 1
-    assert len(chromium.calls) == 1                       # 같은 프로필 문제로 세 번 시도하지 않는다
     out = capsys.readouterr().out
-    assert "이미 같은 프로필" in out
+    assert "로그인 창을 열지 못했습니다" in out
+    assert "원격 디버깅 포트" in out
+
+
+def test_run_stops_when_chrome_is_missing(monkeypatch, capsys):
+    def boom(*args, **kwargs):  # 크롬을 찾지 못했으므로 실행도 하지 않는다
+        raise AssertionError("크롬이 없는데 launch_chrome_process 를 불렀습니다.")
+
+    monkeypatch.setattr(browser_module, "find_chrome_executable", lambda: None)
+    monkeypatch.setattr(browser_module, "launch_chrome_process", boom)
+
+    code = login_window.run("/tmp/프로필")
+
+    assert code == 2
+    assert "1_처음설치.bat" in capsys.readouterr().out

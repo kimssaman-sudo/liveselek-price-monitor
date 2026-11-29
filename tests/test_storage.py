@@ -61,6 +61,21 @@ def test_product_compare_and_shipping_fields_default_and_roundtrip():
     assert product["shipping_filter"] == "all"
 
 
+def test_product_match_keyword_default_and_roundtrip():
+    # 기존 파일에 match_keyword 가 없어도 켜진 것으로 본다
+    storage.save_products([{"id": "p1", "name": "카이스 시티트럭 4종 세트", "keyword": "카이스 시티트럭", "our_price": 19800}])
+    assert storage.load_products()[0]["match_keyword"] is True
+
+    storage.save_products(
+        [{"id": "p2", "name": "카이스 시티트럭 4종 세트", "keyword": "카이스 시티트럭", "our_price": 19800, "match_keyword": False}]
+    )
+    assert storage.load_products()[0]["match_keyword"] is False
+
+    # 글자로 저장된 값도 맘대로 해석한다
+    storage.save_products([{"id": "p3", "name": "x", "match_keyword": "false"}])
+    assert storage.load_products()[0]["match_keyword"] is False
+
+
 def test_history_csv_has_bom_and_korean_headers():
     storage.append_history(
         [

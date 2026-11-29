@@ -242,6 +242,8 @@ def check_one(product: dict, settings: dict, ctx: RunContext, now: datetime | No
         "our_price": our_price,
         "compare_mode": mode,
         "shipping_filter": filters.shipping_filter(product),
+        "match_keyword": filters.match_keyword_enabled(product),
+        "keyword_phrase": filters.search_phrase(product),
         "checked_at": checked_at,
         "status": overall,
         "sources": {"naver": naver_status, "coupang": coupang_status},

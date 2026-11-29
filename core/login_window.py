@@ -9,7 +9,11 @@
 어떻게 도나
 - app.py 사이드바 버튼이 이 파일(core/login_window.py)을 **별도 프로세스**로 띄운다.
   프로그램 본체(점검 스레드)는 멈추지 않고, 사용자는 창을 닫을 때까지 마음대로 로그인한다.
-- 창을 닫으면 프로필 잠금이 풀려 다음 점검부터 이 프로필을 쓸 수 있다.
+- 창은 **Playwright 없이 순수 크롬**이다. core/browser.py 의 launch_chrome_process() 로 설치된
+  크롬을 자동화 플래그 없이 띄우고, 로그인 주소는 크롬 명령줄의 탭으로 넘긴다. 그래서
+  navigator.webdriver·Runtime.enable·addScriptToEvaluateOnNewDocument 같은 봇 지문이 아예 없다
+  (네이버가 '자동화된 브라우저'로 보고 막는 일을 줄인다).
+- 창을 닫으면 크롬 프로세스가 끝나고 프로필 잠금이 풀려 다음 점검부터 이 프로필을 쓸 수 있다.
   (창이 열려 있는 동안 점검은 '이미 같은 프로필로 열린 창이 있습니다' 로 한 회차를 건너뛴다.)
 
 비밀번호는 프로그램 코드·설정 파일 어디에도 저장하지 않는다. 크롬 프로필 폴더의 쿠키만 남는다.
@@ -44,6 +48,9 @@ LOGIN_GUIDE = (
 
 SCRIPT_PATH = Path(__file__).resolve()
 
+#: 크롬 명령줄로 넘길 로그인 탭 주소들(순서대로 새 창의 탭이 된다).
+LOGIN_TABS = tuple(url for url, _ in LOGIN_URLS)
+
 
 # ------------------------------------------------------------------ 명령 만들기
 def build_command(profile_dir: str | Path | None = None, python: str | None = None) -> list[str]:
@@ -65,13 +72,10 @@ def explain_failure(text: str) -> str:
             "이미 같은 프로필을 쓰는 크롬 창이 열려 있습니다. "
             "점검 중인 크롬 창이나 이전에 연 로그인 창을 닫고 다시 눌러 주세요."
         )
-    if "playwright" in lowered and ("not found" in lowered or "executable" in lowered or "install" in lowered):
-        return "브라우저 도구가 설치되어 있지 않습니다. 1_처음설치.bat 을 다시 실행해 주세요."
-    if "asyncio loop" in lowered:
-        return (
-            "로그인 창을 여는 중 브라우저 도구가 프로그램 화면과 충돌했습니다. "
-            "프로그램을 다시 실행한 뒤 한 번만 다시 눌러 주세요."
-        )
+    if any(hint in lowered for hint in ("찾지 못했", "실행 파일을 찾", "not found")) and (
+        "chrome" in lowered or "크롬" in raw or "엣지" in raw
+    ):
+        return "이 PC에서 크롬(또는 엣지)을 찾지 못했습니다. 1_처음설치.bat 을 다시 실행해 주세요."
     detail = ""
     for line in reversed(raw.strip().splitlines()):
         line = line.strip()
@@ -137,96 +141,48 @@ def open_login_window(
 
 # ------------------------------------------------------------------ 별도 프로세스 본체
 def run(profile_dir: str) -> int:
-    """보이는 크롬 창을 띄우고, 사용자가 닫을 때까지 기다린다(별도 프로세스에서 실행).
+    """순수 크롬 창으로 네이버·쿠팡 로그인 탭을 열고, 사용자가 창을 닫을 때까지 기다린다.
 
-    점검용 브라우저(PageFetcher)와 같은 방식 — 설치된 실제 크롬을 자동화 플래그 없이 띄워 CDP 로 붙는다.
-    설치된 크롬이 없을 때만 Playwright 내장 크로미움으로 폴백한다(이때도 자동화 플래그는 빼 낸다).
+    Playwright 를 쓰지 않는다 — 설치된 크롬을 core/browser.py 의 launch_chrome_process() 로
+    자동화 플래그 없이 띄우고, 로그인 주소는 크롬 명령줄의 탭 인자로 넘긴다. 페이지에는
+    CDP 로 붙지도 않으므로 봇 지문(Runtime.enable·webdriver 등)이 남지 않는다.
 
-    여기서 Playwright Sync API 를 써도 되는 이유: 이 함수는 app.py 가 `subprocess.Popen` 으로 띄우는
-    **별도 프로세스**에서만 돈다(Streamlit 화면 스크립트의 asyncio 루프 밖). 그래서
-    'Playwright Sync API inside the asyncio loop' 오류가 나지 않는다. 본체 쪽은 core/browser.py 의
-    PageFetcher 가 순수 CDP 를 먼저 쓰도록 고쳐 두었다.
+    돌려주는 값: 0 정상(창을 닫음) / 1 열지 못함(프로필 잠김 포함) / 2 크롬을 찾지 못함
     """
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        print("playwright 가 설치되어 있지 않습니다. 1_처음설치.bat 을 실행해 주세요.", flush=True)
+    executable = browser_module.find_chrome_executable()
+    if not executable:
+        print(
+            "이 PC에서 크롬(또는 엣지)을 찾지 못했습니다. 1_처음설치.bat 을 실행해 주세요.",
+            flush=True,
+        )
         return 2
 
-    errors: list[str] = []
-    with sync_playwright() as pw:
-        session = None
-        context = None
-        try:
-            session = browser_module.start_real_chrome(
-                pw, profile_dir, headless=False, extra_args=("--start-maximized",)
-            )
-        except browser_module.ChromeStartError as exc:
-            if exc.locked:
-                print(browser_module.PROFILE_LOCK_MESSAGE, flush=True)
-                return 1
-            errors.append(f"설치된 크롬(CDP): {exc}")
-        if session is not None:
-            context = session.context
+    try:
+        proc, _port = browser_module.launch_chrome_process(
+            executable,
+            profile_dir,
+            headless=False,
+            extra_args=(
+                "--start-maximized",
+                "--new-window",
+                "--disable-session-crashed-bubble",  # 예전에 비정상 종료한 프로필에서 '복원' 풍선이 탭을 가리지 않게
+                *LOGIN_TABS,
+            ),
+        )
+    except browser_module.ChromeStartError as exc:
+        if exc.locked:
+            print(browser_module.PROFILE_LOCK_MESSAGE, flush=True)
+        else:
+            print(f"로그인 창을 열지 못했습니다. {exc}", flush=True)
+        return 1
 
-        if context is None:
-            for options in ({"channel": "chrome"}, {"channel": "chromium"}, {}, {"channel": "msedge"}):
-                try:
-                    context = pw.chromium.launch_persistent_context(
-                        profile_dir,
-                        headless=False,
-                        no_viewport=True,
-                        args=[
-                            "--start-maximized",
-                            "--disable-blink-features=AutomationControlled",
-                            "--no-first-run",
-                            "--no-default-browser-check",
-                        ],
-                        ignore_default_args=list(browser_module.AUTOMATION_FLAGS),
-                        **options,
-                    )
-                    break
-                except Exception as exc:  # 프로필 잠김·브라우저 미설치 등
-                    detail = str(exc).strip()
-                    errors.append(f"{options.get('channel') or '기본'}: {(detail.splitlines() or [''])[0][:200]}")
-                    context = None
-                    if browser_module.profile_locked(detail):
-                        print(browser_module.PROFILE_LOCK_MESSAGE, flush=True)
-                        return 1  # 프로필 문제는 다른 브라우저로 바꿔도 같다
-
-        if context is None:
-            print("로그인 창을 열지 못했습니다.", flush=True)
-            for line in errors:
-                print(line, flush=True)
-            return 1
-
-        pages = list(context.pages)
-        for index, (url, label) in enumerate(LOGIN_URLS):
-            try:
-                page = pages[index] if index < len(pages) else context.new_page()
-                page.goto(url, wait_until="domcontentloaded", timeout=60000)
-            except Exception as exc:  # 한 탭이 느려도 나머지 탭은 연다
-                print(f"{label} 탭을 여는 중 문제: {exc}", flush=True)
-
-        print("로그인 창이 열렸습니다. 로그인을 마친 뒤 창을 닫아 주세요.", flush=True)
-        try:
-            if session is not None:
-                # 창을 닫으면 크롬 프로세스가 끝나고 연결이 끊긴다
-                session.browser.wait_for_event("disconnected", timeout=0)
-            else:
-                context.wait_for_event("close", timeout=0)  # 사용자가 창을 닫을 때까지
-        except Exception:
-            pass
-        finally:
-            if session is not None:
-                try:
-                    session.quit()
-                except Exception:
-                    pass
-            try:
-                context.close()
-            except Exception:
-                pass
+    print("로그인 창이 열렸습니다. 로그인을 마친 뒤 창을 닫아 주세요.", flush=True)
+    try:
+        proc.wait()  # 사용자가 크롬 창을 닫을 때까지
+    except KeyboardInterrupt:
+        pass
+    except Exception:
+        pass
     return 0
 
 

@@ -155,6 +155,19 @@ def save_settings(settings: dict) -> None:
 
 
 # ---------------------------------------------------------------- 상품
+def _as_flag(value, default: bool = True) -> bool:
+    """JSON·옛 파일에서 온 켜기/끄기 값을 참·거짓으로 맞춘다(없으면 default)."""
+    if value is None:
+        return bool(default)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("0", "false", "no", "off", ""):
+            return False
+        if text in ("1", "true", "yes", "on"):
+            return True
+    return bool(value)
+
+
 def normalize_product(raw: dict) -> dict:
     """상품 한 건을 화면/로직이 기대하는 형태로 맞춘다."""
     compare = str(raw.get("compare_mode") or "le").strip().lower()
@@ -173,6 +186,7 @@ def normalize_product(raw: dict) -> dict:
         "min_price_ratio": int(raw.get("min_price_ratio") or 40),
         "compare_mode": compare,  # le: 공구가 이하(<=) / lt: 공구가 미만(<)
         "shipping_filter": ship_filter,  # all: 전체 / free: 무료배송·로켓배송만
+        "match_keyword": _as_flag(raw.get("match_keyword", True)),  # 상품명에 검색어가 그대로 든 것만
         "interval_minutes": int(raw.get("interval_minutes") or 0),
         "enabled": bool(raw.get("enabled", True)),
         "memo": str(raw.get("memo") or ""),

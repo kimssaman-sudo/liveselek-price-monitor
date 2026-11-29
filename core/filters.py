@@ -1,5 +1,8 @@
 """상품명 필터와 공구가 비교 규칙.
 
+- 검색어 일치 필터: 등록한 검색 키워드가 상품명에 **띄어쓰기 그대로** 들어 있는 상품만 남긴다
+  ('카이스 시티트럭' → '하하컴퍼니 카이스 시티트럭 중장비 4종 세트' 통과, '시티트럭 시리즈' 제외).
+  검색 키워드를 비워 두고 상품명만 적었을 때는 상품명에서 핵심 단어를 뽑아 모두 들어 있는지 본다.
 - 제외 키워드: 상품명에 들어 있으면 버린다(사은품·리필·케이스 등).
 - 최소 정상가 필터: 공구가의 40% 같은 기준보다 싼 상품은 미끼·소모품으로 보고 버린다.
 - 배송비: 실구매가(상품가 + 배송비)로 비교한다. 배송비를 못 읽으면 상품가만으로 비교하고
@@ -30,6 +33,21 @@ SHIPPING_OPTIONS = {
 }
 DEFAULT_SHIPPING_FILTER = SHIPPING_ALL
 
+#: 상품명 검색어 일치 필터 기본값(켜짐). 상품마다 끌 수 있다.
+MATCH_KEYWORD_DEFAULT = True
+
+#: 상품명만 있을 때 핵심 단어에서 빼 두는 흔한 수량·수식어 — 이것만으로는 상품을 가려내지 못한다.
+_NOISE_WORDS = {
+    "세트", "단품", "개입", "박스", "묶음", "팩", "구성", "모음", "정품", "공식",
+    "무료배송", "당일발송", "특가", "공구가", "공구", "공동구매", "판매", "상품",
+}
+
+#: '4종', '2개', '1박스' 처럼 숫자+단위뿐인 말.
+_NUMBER_UNIT = re.compile(
+    r"^\d+\s*(개|종|입|장|매|팩|박스|세트|봉|병|캔|ml|g|kg|l|cm|mm|m|인치|호|p|ea|개입)?$",
+    re.IGNORECASE,
+)
+
 _LT_WORDS = ("lt", "less", "<", "미만", "공구가 미만")
 _FREE_WORDS = ("free", "무료", "무료배송", "rocket", "로켓", "무료배송·로켓배송만")
 
@@ -51,6 +69,63 @@ def parse_keywords(raw) -> list[str]:
 def _normalize(text: str) -> str:
     """띄어쓰기·대소문자 차이를 없앤 비교용 문자열."""
     return re.sub(r"\s+", "", str(text or "")).lower()
+
+
+def _phrase(text) -> str:
+    """앞뒤 공백을 지우고 연속 공백만 1칸으로 정리한 소문자 문자열(검색어 그대로 비교용)."""
+    return re.sub(r"\s+", " ", str(text or "")).strip().lower()
+
+
+def match_keyword_enabled(product: dict) -> bool:
+    """상품의 '검색어 일치' 필터가 켜져 있는가(기본 켜짐, 상품마다 끌 수 있다)."""
+    value = (product or {}).get("match_keyword", MATCH_KEYWORD_DEFAULT)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("0", "false", "no", "off", "")
+    return bool(value)
+
+
+def search_phrase(product: dict) -> str:
+    """상품명에 그대로 들어 있어야 하는 검색어(비어 있으면 '')."""
+    return _phrase((product or {}).get("keyword") or "")
+
+
+def core_words(text: str) -> list[str]:
+    """검색어를 비워 두었을 때 상품명에서 뽑는 핵심 단어.
+
+    '카이스 시티트럭 4종 세트' → ['카이스', '시티트럭'] (수량·단위·흔한 수식어는 뺀다).
+    """
+    words: list[str] = []
+    for word in re.split(r"[\s,·/\\+()\[\]{}'\"]+", _phrase(text)):
+        if not word or word in _NOISE_WORDS or _NUMBER_UNIT.match(word):
+            continue
+        if word not in words:
+            words.append(word)
+    return words
+
+
+def title_matches_keyword(title: str, product: dict) -> bool:
+    """상품명에 검색 키워드가 그대로 들어 있는가(대소문자·앞뒤/연속 공백만 무시).
+
+    - 검색 키워드가 있으면 **그 문구가 통째로** 상품명에 들어 있어야 한다.
+      '카이스 시티트럭' → '하하컴퍼니 카이스 시티트럭 중장비 4종 세트' 통과,
+      '시티트럭 시리즈'·'아이윌컴퍼니'·'카이스 중장비'는 제외.
+      띄어쓰기만 다르게 적은 '카이스시티트럭'도 같은 상품으로 본다.
+    - 검색 키워드를 비워 두었으면 상품명에서 뽑은 핵심 단어가 모두 들어 있는지 본다.
+    - 가릴 단어가 하나도 없으면 막지 않는다.
+    """
+    title_text = _phrase(title)
+    phrase = search_phrase(product)
+    if phrase:
+        if phrase in title_text:
+            return True
+        # 띄어쓰기만 다른 표기(카이스시티트럭·카이스  시티트럭)도 같은 상품으로 본다
+        return _normalize(phrase) in _normalize(title_text)
+
+    words = core_words((product or {}).get("name") or "")
+    if not words:
+        return True
+    flat = _normalize(title_text)
+    return all(_normalize(word) in flat for word in words)
 
 
 def title_matches(title: str, word: str) -> bool:
@@ -171,12 +246,14 @@ def apply(items: list[dict], product: dict) -> tuple[list[dict], dict]:
     keywords = parse_keywords(product.get("exclude_keywords"))
     floor = min_price_floor(product)
     ship_mode = shipping_filter(product)
+    match_keyword = match_keyword_enabled(product)
 
     kept: list[dict] = []
     dropped_excluded = 0
     dropped_cheap = 0
     dropped_no_price = 0
     dropped_shipping = 0
+    dropped_keyword = 0
 
     for item in items:
         title = str(item.get("title") or "")
@@ -187,6 +264,9 @@ def apply(items: list[dict], product: dict) -> tuple[list[dict], dict]:
             continue
         if is_excluded(title, keywords):
             dropped_excluded += 1
+            continue
+        if match_keyword and not title_matches_keyword(title, product):
+            dropped_keyword += 1
             continue
         if floor and price < floor:
             dropped_cheap += 1
@@ -212,6 +292,8 @@ def apply(items: list[dict], product: dict) -> tuple[list[dict], dict]:
         "cheap": dropped_cheap,
         "no_price": dropped_no_price,
         "shipping": dropped_shipping,
+        "keyword_mismatch": dropped_keyword,
+        "match_keyword": match_keyword,
         "floor": floor,
         "shipping_filter": ship_mode,
     }

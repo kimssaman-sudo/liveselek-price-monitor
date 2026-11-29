@@ -330,9 +330,12 @@ def start_real_chrome(
     start_timeout: float = 20.0,
     extra_args: tuple[str, ...] | list[str] = (),
 ) -> ChromeSession:
-    """설치된 크롬을 직접 띄우고 Playwright 로 CDP 에 붙는다(로그인 창 전용).
+    """설치된 크롬을 직접 띄우고 Playwright 로 CDP 에 붙는다(진단·폴백용).
 
-    점검용 수집(PageFetcher)은 이 경로를 쓰지 않는다 — Playwright 가 Runtime.enable 을 켜기 때문이다.
+    로그인 창(core/login_window.py)은 이제 이 경로를 쓰지 않는다 — Playwright 의 connect_over_cdp 는
+    Runtime.enable·유틸리티 스크립트를 넣어 봇 지문을 남기므로, 로그인 창은 launch_chrome_process()
+    로 순수 크롬만 띄우고 페이지에는 CDP 로 붙지 않는다.
+    점검용 수집(PageFetcher)도 이 경로를 쓰지 않는다 — Playwright 가 Runtime.enable 을 켜기 때문이다.
     실패하면 ChromeStartError. 크롬 실행 파일이 없거나, 프로필이 잠겼거나, 포트가 열리지 않았을 때다.
     (프로필 잠김은 exc.locked 로 구분해 부르는 쪽이 '창을 닫아 주세요' 안내를 할 수 있게 한다.)
     """

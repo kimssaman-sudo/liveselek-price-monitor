@@ -154,6 +154,80 @@ def test_apply_sorts_by_total_price_not_product_price():
     assert [item["mall"] for item in kept] == ["B", "A"]
 
 
+def test_match_keyword_defaults_to_on():
+    assert filters.match_keyword_enabled({}) is True
+    assert filters.match_keyword_enabled({"match_keyword": True}) is True
+    assert filters.match_keyword_enabled({"match_keyword": False}) is False
+    assert filters.match_keyword_enabled({"match_keyword": "false"}) is False
+
+
+def test_keyword_phrase_must_appear_whole_in_title():
+    """실제 사례: 검색 키워드 '카이스 시티트럭'은 상품명에 통째로 들어 있어야 통과한다."""
+    product = {"keyword": "카이스 시티트럭"}
+    assert filters.title_matches_keyword("하하컴퍼니 카이스 시티트럭 중장비 4종 세트", product)
+    assert filters.title_matches_keyword("카이스 시티트럭 4종 세트", product)
+    assert filters.title_matches_keyword("하하컴퍼니 카이스  시티트럭", product)   # 연속 공백은 1칸으로 정리
+    assert filters.title_matches_keyword("카이스시티트럭 4종", product)              # 띄어쓰기만 다르게 적은 경우
+    assert filters.title_matches_keyword("  카이스 시티트럭", product)              # 앞뒤 공백 무시
+
+    # 단어가 따로따로 들어 있는 것은 통과시키지 않는다
+    assert not filters.title_matches_keyword("꼬마버스 타요", product)
+    assert not filters.title_matches_keyword("아이윌컴퍼니 프리미엄 시티 컨테이너 트럭", product)
+    assert not filters.title_matches_keyword("시티트럭 시리즈 키즈캔디", product)
+    assert not filters.title_matches_keyword("카이스 중장비", product)
+
+
+def test_keyword_phrase_ignores_case_and_repeated_spaces():
+    product = {"keyword": "City Truck"}
+    assert filters.title_matches_keyword("Haha CITY  truck 4종 세트", product)
+    assert not filters.title_matches_keyword("City Bus", product)
+
+
+def test_name_words_are_used_when_keyword_is_empty():
+    product = {"name": "카이스 시티트럭 4종 세트", "keyword": ""}
+    assert filters.core_words("카이스 시티트럭 4종 세트") == ["카이스", "시티트럭"]
+    assert filters.title_matches_keyword("하하컴퍼니 카이스 시티트럭 중장비 4종 세트", product)
+    assert not filters.title_matches_keyword("시티트럭 시리즈 키즈캔디", product)
+    assert not filters.title_matches_keyword("아이윌컴퍼니 프리미엄 시티 컨테이너 트럭", product)
+
+
+def test_apply_drops_titles_without_the_search_phrase():
+    product = {
+        "name": "카이스 시티트럭 4종 세트",
+        "keyword": "카이스 시티트럭",
+        "our_price": 19800,
+        "min_price_enabled": False,
+    }
+    items = [
+        {"mall": "쿠팡", "title": "하하컴퍼니 카이스 시티트럭 중장비 4종 세트", "price": 19800},
+        {"mall": "쿠팡", "title": "꼬마버스 타요", "price": 15800},
+        {"mall": "쿠팡", "title": "아이윌컴퍼니 프리미엄 시티 컨테이너 트럭", "price": 18900},
+        {"mall": "쿠팡", "title": "시티트럭 시리즈 키즈캔디", "price": 9900},
+    ]
+    kept, stats = filters.apply(items, product)
+    assert [item["title"] for item in kept] == ["하하컴퍼니 카이스 시티트럭 중장비 4종 세트"]
+    assert stats["keyword_mismatch"] == 3
+    assert stats["match_keyword"] is True
+    assert stats["kept"] == 1
+
+
+def test_match_keyword_can_be_turned_off_per_product():
+    product = {
+        "keyword": "카이스 시티트럭",
+        "our_price": 19800,
+        "min_price_enabled": False,
+        "match_keyword": False,
+    }
+    items = [
+        {"mall": "쿠팡", "title": "하하컴퍼니 카이스 시티트럭 중장비 4종 세트", "price": 19800},
+        {"mall": "쿠팡", "title": "꼬마버스 타요", "price": 15800},
+    ]
+    kept, stats = filters.apply(items, product)
+    assert len(kept) == 2
+    assert stats["keyword_mismatch"] == 0
+    assert stats["match_keyword"] is False
+
+
 def test_alert_key_normalizes_mall_and_price():
     key1 = filters.alert_key("abc", "쿠팡", 32800)
     key2 = filters.alert_key("abc", " 쿠팡 ", 32800)

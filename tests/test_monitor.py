@@ -34,7 +34,7 @@ def naver_items():
 
 def coupang_items():
     return [
-        {"source": "coupang", "mall": "쿠팡", "title": "홈플러스 미니 청소기", "price": 35900, "link": "https://e"},
+        {"source": "coupang", "mall": "쿠팡", "title": "홈플러스 미니 무선 청소기", "price": 35900, "link": "https://e"},
     ]
 
 
@@ -104,8 +104,8 @@ def test_shipping_fee_pushes_total_over_group_price(armed_settings, fake_sources
 
 def test_lt_mode_does_not_alert_on_equal_total(armed_settings, fake_sources, monkeypatch):
     items = [
-        {"source": "naver", "mall": "11번가", "title": "같은 가격", "price": 39900, "shipping_fee": 0, "link": ""},
-        {"source": "coupang", "mall": "쿠팡", "title": "더 싼 것", "price": 39899, "shipping_fee": 0, "link": ""},
+        {"source": "naver", "mall": "11번가", "title": "무선 청소기 같은 가격", "price": 39900, "shipping_fee": 0, "link": ""},
+        {"source": "coupang", "mall": "쿠팡", "title": "무선 청소기 더 싼 것", "price": 39899, "shipping_fee": 0, "link": ""},
     ]
     monkeypatch.setattr(
         monitor, "_collect_naver",
@@ -127,7 +127,7 @@ def test_lt_mode_does_not_alert_on_equal_total(armed_settings, fake_sources, mon
 def test_lt_mode_no_hit_message(armed_settings, fake_sources, monkeypatch):
     monkeypatch.setattr(
         monitor, "_collect_naver",
-        lambda p, s, c: ([{"source": "naver", "mall": "11번가", "title": "같은 가격", "price": 39900, "shipping_fee": 0}],
+        lambda p, s, c: ([{"source": "naver", "mall": "11번가", "title": "무선 청소기 같은 가격", "price": 39900, "shipping_fee": 0}],
                          {"status": "ok", "method": "페이지", "count": 1, "message": ""}),
     )
     monkeypatch.setattr(
@@ -140,11 +140,76 @@ def test_lt_mode_no_hit_message(armed_settings, fake_sources, monkeypatch):
     assert result["alert"]["message"] == "공구가 미만 상품 없음"
 
 
+def test_check_one_counts_keyword_mismatch(armed_settings, fake_sources, monkeypatch):
+    """검색어 '카이스 시티트럭'에 안 맞는 주변 상품은 '제외(검색어 불일치)'로 집계된다."""
+    items = [
+        {"source": "coupang", "mall": "쿠팡", "title": "하하컴퍼니 카이스 시티트럭 중장비 4종 세트", "price": 19800, "shipping_fee": 0},
+        {"source": "coupang", "mall": "쿠팡", "title": "꼬마버스 타요", "price": 17900, "shipping_fee": 0},
+        {"source": "coupang", "mall": "쿠팡", "title": "아이윌컴퍼니 프리미엄 시티 컨테이너 트럭", "price": 18900, "shipping_fee": 0},
+        {"source": "naver", "mall": "11번가", "title": "시티트럭 시리즈 키즈캔디", "price": 9900, "shipping_fee": 0},
+    ]
+    monkeypatch.setattr(
+        monitor,
+        "_collect_naver",
+        lambda p, s, c: ([it for it in items if it["source"] == "naver"], {"status": "ok", "method": "페이지", "count": 1, "message": ""}),
+    )
+    monkeypatch.setattr(
+        monitor,
+        "_collect_coupang",
+        lambda p, s, c: ([it for it in items if it["source"] == "coupang"], {"status": "ok", "method": "브라우저", "count": 3, "message": ""}),
+    )
+    storage.save_products(
+        [make_product(name="카이스 시티트럭 4종 세트", keyword="카이스 시티트럭", our_price=19800)]
+    )
+    product = storage.load_products()[0]
+    result = monitor.check_one(product, armed_settings, monitor.RunContext(armed_settings, fetcher=object()))
+
+    assert result["match_keyword"] is True
+    assert result["keyword_phrase"] == "카이스 시티트럭"
+    assert [item["title"] for item in result["items"]] == ["하하컴퍼니 카이스 시티트럭 중장비 4종 세트"]
+    assert result["stats"]["keyword_mismatch"] == 3
+    assert result["stats"]["total"] == 4
+    assert result["stats"]["kept"] == 1
+
+
+def test_keyword_match_can_be_turned_off(armed_settings, fake_sources, monkeypatch):
+    items = [
+        {"source": "coupang", "mall": "쿠팡", "title": "하하컴퍼니 카이스 시티트럭 4종", "price": 19800, "shipping_fee": 0},
+        {"source": "coupang", "mall": "쿠팡", "title": "꼬마버스 타요", "price": 17900, "shipping_fee": 0},
+    ]
+    monkeypatch.setattr(
+        monitor,
+        "_collect_naver",
+        lambda p, s, c: ([], {"status": "ok", "method": "페이지", "count": 0, "message": ""}),
+    )
+    monkeypatch.setattr(
+        monitor,
+        "_collect_coupang",
+        lambda p, s, c: (items, {"status": "ok", "method": "브라우저", "count": 2, "message": ""}),
+    )
+    storage.save_products(
+        [
+            make_product(
+                name="카이스 시티트럭 4종 세트",
+                keyword="카이스 시티트럭",
+                our_price=19800,
+                match_keyword=False,
+            )
+        ]
+    )
+    result = monitor.check_one(
+        storage.load_products()[0], armed_settings, monitor.RunContext(armed_settings, fetcher=object())
+    )
+    assert result["match_keyword"] is False
+    assert result["stats"]["keyword_mismatch"] == 0
+    assert len(result["items"]) == 2
+
+
 def test_shipping_filter_free_only_keeps_rocket_and_free(armed_settings, fake_sources, monkeypatch):
     items = [
-        {"source": "naver", "mall": "11번가", "title": "무료배송 청소기", "price": 33000, "shipping_fee": 0, "link": ""},
-        {"source": "naver", "mall": "G마켓", "title": "배송비 청소기", "price": 30000, "shipping_fee": 3000, "link": ""},
-        {"source": "coupang", "mall": "쿠팡", "title": "로켓 청소기", "price": 35000, "shipping_fee": 0, "rocket": True, "link": ""},
+        {"source": "naver", "mall": "11번가", "title": "무료배송 무선 청소기", "price": 33000, "shipping_fee": 0, "link": ""},
+        {"source": "naver", "mall": "G마켓", "title": "배송비 무선 청소기", "price": 30000, "shipping_fee": 3000, "link": ""},
+        {"source": "coupang", "mall": "쿠팡", "title": "로켓 무선 청소기", "price": 35000, "shipping_fee": 0, "rocket": True, "link": ""},
     ]
     monkeypatch.setattr(
         monitor, "_collect_naver",
@@ -158,7 +223,7 @@ def test_shipping_filter_free_only_keeps_rocket_and_free(armed_settings, fake_so
     result = monitor.check_one(storage.load_products()[0], armed_settings, monitor.RunContext(armed_settings, fetcher=object()))
 
     titles = [item["title"] for item in result["items"]]
-    assert titles == ["무료배송 청소기", "로켓 청소기"]
+    assert titles == ["무료배송 무선 청소기", "로켓 무선 청소기"]
     assert result["stats"]["shipping"] == 1
     assert result["shipping_filter"] == "free"
 

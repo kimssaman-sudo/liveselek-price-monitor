@@ -637,6 +637,7 @@ with st.expander("➕ 새 공구 상품 등록", expanded=not products):
                 "our_price": price,
                 "compare_mode": st.session_state["q_compare"],
                 "shipping_filter": st.session_state["q_shipping"],
+                "match_keyword": True,
                 "exclude_keywords": "",
                 "min_price_enabled": bool(defaults.get("default_min_price_enabled", True)),
                 "min_price_ratio": int(defaults.get("default_min_price_ratio") or 40),
@@ -667,12 +668,16 @@ def source_foot(result: dict) -> str:
     stats = result.get("stats") or {}
     if stats:
         dropped = [f"제외 {stats.get('excluded', 0)}"] if stats.get("excluded") else []
+        if stats.get("keyword_mismatch"):
+            dropped.append(f"제외(검색어 불일치) {stats['keyword_mismatch']}")
         if stats.get("cheap"):
             dropped.append(f"최소가 미달 {stats['cheap']}")
         if stats.get("shipping"):
             dropped.append(f"배송 조건 미달 {stats['shipping']}")
         tail = f" ({', '.join(dropped)})" if dropped else ""
         parts.append(f"모은 {stats.get('total', 0)}건 → 남은 {stats.get('kept', 0)}건{tail}")
+        if stats.get("keyword_mismatch") and not stats.get("kept"):
+            parts.append("검색어 일치 필터로 모두 제외 — [검색 키워드]를 줄이거나 체크를 꺼 보세요")
     alert = (result.get("alert") or {}).get("message")
     if alert:
         parts.append(f"알림: {alert}")
@@ -837,6 +842,16 @@ def product_fields(prefix: str) -> dict:
         key=f"{prefix}_shipping",
         help="'무료배송·로켓배송만'을 고르면 배송비가 드는 상품과 배송비를 확인하지 못한 상품은 뺍니다.",
     )
+    st.checkbox(
+        "상품명에 검색 키워드가 그대로 들어간 것만 보기",
+        key=f"{prefix}_match",
+        help=(
+            "켜 두면 등록한 검색 키워드가 상품명에 띄어쓰기까지 그대로 들어간 상품만 남깁니다. "
+            "예: 검색 키워드 '카이스 시티트럭' → '하하컴퍼니 카이스 시티트럭 4종 세트'는 남고 "
+            "'꼬마버스 타요'·'시티트럭 시리즈'는 빠집니다. 검색 키워드를 비워 두면 상품명에서 "
+            "핵심 단어를 뽑아 씁니다."
+        ),
+    )
     st.text_input(
         "제외 키워드 (쉼표로 구분)",
         key=f"{prefix}_exclude",
@@ -859,6 +874,7 @@ def product_fields(prefix: str) -> dict:
         "our_price": int(st.session_state[f"{prefix}_price"]),
         "compare_mode": st.session_state[f"{prefix}_compare"],
         "shipping_filter": st.session_state[f"{prefix}_shipping"],
+        "match_keyword": bool(st.session_state[f"{prefix}_match"]),
         "exclude_keywords": st.session_state[f"{prefix}_exclude"].strip(),
         "min_price_enabled": bool(st.session_state[f"{prefix}_min_on"]),
         "min_price_ratio": int(st.session_state[f"{prefix}_min_ratio"]),
@@ -875,6 +891,7 @@ def seed_product_state(prefix: str, product: dict | None = None) -> None:
         "price": product["our_price"] if product else 0,
         "compare": product.get("compare_mode", filters.COMPARE_LE) if product else filters.COMPARE_LE,
         "shipping": product.get("shipping_filter", filters.SHIPPING_ALL) if product else filters.SHIPPING_ALL,
+        "match": bool(product.get("match_keyword", filters.MATCH_KEYWORD_DEFAULT)) if product else True,
         "exclude": product["exclude_keywords"] if product else "",
         "min_on": product["min_price_enabled"] if product else True,
         "min_ratio": product["min_price_ratio"] if product else 40,
@@ -935,6 +952,7 @@ with tab_products:
         sub = (
             f"공구가 {won(product['our_price'])} · {filters.compare_label(product)} · "
             f"{filters.shipping_label(product)} · 주기 {esc(interval_label)}"
+            + ("" if product.get("match_keyword", True) else " · 검색어 일치 필터 끔")
         )
         st.markdown(
             product_card(
@@ -1006,6 +1024,7 @@ with tab_products:
                         "our_price": int(st.session_state[f"{prefix}_price"]),
                         "compare_mode": st.session_state[f"{prefix}_compare"],
                         "shipping_filter": st.session_state[f"{prefix}_shipping"],
+                        "match_keyword": bool(st.session_state[f"{prefix}_match"]),
                         "exclude_keywords": st.session_state[f"{prefix}_exclude"].strip(),
                         "min_price_enabled": bool(st.session_state[f"{prefix}_min_on"]),
                         "min_price_ratio": int(st.session_state[f"{prefix}_min_ratio"]),
@@ -1040,6 +1059,7 @@ with tab_products:
                     "our_price": data["our_price"],
                     "compare_mode": st.session_state["new_compare"],
                     "shipping_filter": st.session_state["new_shipping"],
+                    "match_keyword": bool(st.session_state["new_match"]),
                     "exclude_keywords": st.session_state["new_exclude"].strip(),
                     "min_price_enabled": bool(st.session_state["new_min_on"]),
                     "min_price_ratio": int(st.session_state["new_min_ratio"]),
