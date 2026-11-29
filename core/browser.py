@@ -31,7 +31,7 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlparse
 
-from . import paths
+from . import paths, raw_cdp
 
 BLOCK_STATUS = {403, 418, 429, 430, 999}
 
@@ -262,23 +262,17 @@ class ChromeSession:
             pass
 
 
-def start_real_chrome(
-    pw,
+def launch_chrome_process(
+    executable: str | Path,
     profile_dir: str | Path,
     headless: bool = True,
-    chrome_path: str | None = None,
     start_timeout: float = 20.0,
     extra_args: tuple[str, ...] | list[str] = (),
-) -> ChromeSession:
-    """설치된 크롬을 Playwright 없이 직접 띄우고 CDP 로 붙는다.
+) -> tuple:
+    """설치된 크롬을 자동화 플래그 없이 띄우고 디버깅 포트가 열릴 때까지 기다린다 → (프로세스, 포트).
 
-    실패하면 ChromeStartError. 크롬 실행 파일이 없거나, 프로필이 잠겼거나, 포트가 열리지 않았을 때다.
-    (프로필 잠김은 exc.locked 로 구분해 부르는 쪽이 '창을 닫아 주세요' 안내를 할 수 있게 한다.)
+    실패하면 ChromeStartError(프로필 잠김이면 exc.locked=True).
     """
-    executable = chrome_path or find_chrome_executable()
-    if not executable:
-        raise ChromeStartError("이 PC에서 크롬(또는 엣지) 실행 파일을 찾지 못했습니다.")
-
     profile = Path(profile_dir)
     try:
         profile.mkdir(parents=True, exist_ok=True)
@@ -307,6 +301,30 @@ def start_real_chrome(
                 first = line.strip()[:200]
                 break
         raise ChromeStartError(first or "크롬이 원격 디버깅 포트를 열지 못했습니다.", locked=profile_locked(detail))
+    return proc, port
+
+
+def start_real_chrome(
+    pw,
+    profile_dir: str | Path,
+    headless: bool = True,
+    chrome_path: str | None = None,
+    start_timeout: float = 20.0,
+    extra_args: tuple[str, ...] | list[str] = (),
+) -> ChromeSession:
+    """설치된 크롬을 직접 띄우고 Playwright 로 CDP 에 붙는다(로그인 창 전용).
+
+    점검용 수집(PageFetcher)은 이 경로를 쓰지 않는다 — Playwright 가 Runtime.enable 을 켜기 때문이다.
+    실패하면 ChromeStartError. 크롬 실행 파일이 없거나, 프로필이 잠겼거나, 포트가 열리지 않았을 때다.
+    (프로필 잠김은 exc.locked 로 구분해 부르는 쪽이 '창을 닫아 주세요' 안내를 할 수 있게 한다.)
+    """
+    executable = chrome_path or find_chrome_executable()
+    if not executable:
+        raise ChromeStartError("이 PC에서 크롬(또는 엣지) 실행 파일을 찾지 못했습니다.")
+
+    proc, port = launch_chrome_process(
+        executable, profile_dir, headless=headless, start_timeout=start_timeout, extra_args=extra_args
+    )
 
     try:
         browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
@@ -320,6 +338,67 @@ def start_real_chrome(
         contexts = []
     context = contexts[0] if contexts else browser.new_context()
     return ChromeSession(proc, browser, context, port, str(executable))
+
+
+class RawChromeSession:
+    """설치된 크롬을 띄워 **순수 CDP**(raw_cdp)로 붙은 결과(프로세스·페이지).
+
+    Playwright 를 아예 쓰지 않으므로 Runtime.enable·addScriptToEvaluateOnNewDocument 가
+    크롬 안으로 들어가지 않는다 → 쿠팡 Akamai·네이버 봇 탐지에 걸리지 않는다.
+    """
+
+    def __init__(self, proc, page, port: int, executable: str):
+        self.proc = proc
+        self.page = page
+        self.port = int(port)
+        self.executable = str(executable)
+
+    def quit(self) -> None:
+        """크롬을 정상 종료한다(Browser.close → 쿠키 저장). 안 되면 프로세스를 종료한다."""
+        try:
+            self.page.close_browser()
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout=5)
+        except Exception:
+            _stop_process(self.proc)
+        try:
+            self.page.close()
+        except Exception:
+            pass
+
+
+def connect_raw_page(port: int, timeout: float = 60.0):
+    """순수 CDP 로 페이지 탭에 붙는다(테스트에서 바꿔 끼우는 지점)."""
+    return raw_cdp.RawCDPPage.open_port(port, timeout=timeout)
+
+
+def start_raw_chrome(
+    profile_dir: str | Path,
+    headless: bool = True,
+    chrome_path: str | None = None,
+    start_timeout: float = 20.0,
+    extra_args: tuple[str, ...] | list[str] = (),
+) -> RawChromeSession:
+    """설치된 크롬을 띄우고 Playwright 없이 순수 CDP 로만 붙는다.
+
+    Playwright 의 connect_over_cdp 는 붙는 순간 Runtime.enable 과 유틸리티 스크립트를 넣어
+    봇 탐지에 걸리므로, 실제 크롬을 찾았을 때는 이 경로를 먼저 쓴다.
+    """
+    executable = chrome_path or find_chrome_executable()
+    if not executable:
+        raise ChromeStartError("이 PC에서 크롬(또는 엣지) 실행 파일을 찾지 못했습니다.")
+
+    proc, port = launch_chrome_process(
+        executable, profile_dir, headless=headless, start_timeout=start_timeout, extra_args=extra_args
+    )
+    try:
+        page = connect_raw_page(port)
+    except Exception as exc:
+        _stop_process(proc)
+        raise ChromeStartError(f"크롬에 연결하지 못했습니다: {exc}") from exc
+    return RawChromeSession(proc, page, port, str(executable))
 
 
 # ---------------------------------------------------------------- 워밍업
@@ -368,6 +447,8 @@ class PageFetcher:
         self._context = None
         self._page = None
         self._session: ChromeSession | None = None
+        #: 실제 크롬을 순수 CDP 로 붙였을 때의 세션(Playwright 없음).
+        self._raw: RawChromeSession | None = None
         self._warmed: set[str] = set()
         self.launch_note = ""
 
@@ -407,8 +488,7 @@ class PageFetcher:
         notes: list[str] = []
         if self.real_chrome:
             try:
-                session = start_real_chrome(
-                    self._pw,
+                session = start_raw_chrome(
                     profile,
                     headless=self.headless,
                     chrome_path=self.chrome_path,
@@ -420,14 +500,12 @@ class PageFetcher:
                     raise BrowserUnavailable(PROFILE_LOCK_MESSAGE) from exc
                 notes.append(str(exc))
             else:
-                self._session = session
-                self._context = session.context
-                self.launch_note = f"설치된 크롬(CDP): {Path(session.executable).name}"
+                self._raw = session
+                self.launch_note = f"설치된 크롬(순수 CDP): {Path(session.executable).name}"
 
-        if self._context is None:
+        if self._raw is None and self._context is None:
             self._launch_with_playwright(notes)
-
-        self._prepare_page()
+            self._prepare_page()
 
     def _launch_with_playwright(self, notes: list[str]) -> None:
         """실제 크롬을 못 쓸 때의 폴백 — 내장 크로미움(자동화 플래그 제거)."""
@@ -478,13 +556,7 @@ class PageFetcher:
             self._browser = None
 
     def _prepare_page(self) -> None:
-        try:
-            self._context.add_init_script(
-                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
-            )
-        except Exception:  # pragma: no cover - 아주 드문 경우
-            pass
-
+        # add_init_script 는 쓰지 않는다 — Page.addScriptToEvaluateOnNewDocument 와 같은 흔적을 남긴다.
         pages = []
         try:
             pages = list(self._context.pages)
@@ -511,6 +583,13 @@ class PageFetcher:
             pass
 
     def close(self) -> None:
+        raw = self._raw
+        if raw is not None:
+            try:
+                raw.quit()  # Browser.close 로 정상 종료(쿠키 저장) → 안 되면 프로세스 종료
+            except Exception:
+                pass
+            self._raw = None
         session = self._session
         if session is not None:
             try:
@@ -536,6 +615,41 @@ class PageFetcher:
         self._context = self._browser = self._pw = self._page = None
 
     # ------------------------------------------------------------ 읽기
+    def search_html(
+        self,
+        site: str,
+        keyword: str,
+        fallback_url: str | None = None,
+        wait_selector: str | None = None,
+        settle_ms: int = DEFAULT_SETTLE_MS,
+        scroll: bool = True,
+    ) -> str:
+        """검색어를 **검색창에 직접 입력해 Enter** 로 검색한 뒤의 HTML 을 돌려준다.
+
+        실제 크롬을 순수 CDP 로 붙였으면 홈 → 검색창 입력 → Enter → 스크롤 순서로,
+        사람이 하는 것과 같은 동작을 한다. Playwright 폴백일 때만 검색 주소로 바로 들어간다.
+        """
+        self.start()
+        word = str(keyword or "").strip()
+        if not word:
+            raise BrowserError("검색어가 비어 있습니다.")
+        key = raw_cdp.normalize_site(site)
+
+        if self._raw is not None and key:
+            home_wait = max(int(settle_ms or 0), raw_cdp.HOME_SETTLE_MS)
+            try:
+                content = self._raw.page.search(key, word, settle_ms=home_wait, scroll=scroll)
+            except raw_cdp.RawCDPError as exc:
+                raise BrowserError(f"페이지를 열지 못했습니다: {exc}") from exc
+            self._warmed.add(raw_cdp.SITES[key].home)
+            self._guard_raw_content(content)
+            return content
+
+        url = fallback_url or (raw_cdp.SITES[key].search_url(word) if key else "")
+        if not url:
+            raise BrowserError(f"검색 주소를 알 수 없습니다: {site}")
+        return self.html(url, wait_selector=wait_selector, settle_ms=settle_ms, scroll=scroll)
+
     def html(
         self,
         url: str,
@@ -547,8 +661,12 @@ class PageFetcher:
 
         첫 방문이면 사이트 홈을 한 번 거쳐 쿠키를 받고(워밍업), 그래도 막히면 한 번 더 시도한다.
         settle_ms 만큼 기다린 뒤 한 번 스크롤해 화면 아래쪽 상품까지 그려지게 하고, 다시 조금 기다린다.
+        주소에 검색어(q·query)가 있고 네이버 쇼핑·쿠팡이면 검색창 입력으로 검색한다.
         """
         self.start()
+
+        if self._raw is not None:
+            return self._html_raw(url, wait_selector=wait_selector, settle_ms=settle_ms, scroll=scroll)
 
         home = self._take_warmup(url)
         if home:
@@ -601,6 +719,46 @@ class PageFetcher:
         if len(content) < 500:
             raise BrowserBlocked("페이지 내용이 거의 비어 있습니다(차단되었을 수 있습니다).")
         return content
+
+    def _html_raw(
+        self,
+        url: str,
+        wait_selector: str | None = None,
+        settle_ms: int = DEFAULT_SETTLE_MS,
+        scroll: bool = True,
+    ) -> str:
+        """순수 CDP 로 HTML 을 읽는다(검색 주소면 검색창 입력 흐름)."""
+        raw = self._raw.page
+        site = raw_cdp.site_for_url(url)
+        keyword = raw_cdp.keyword_from_url(url)
+        try:
+            if site and keyword:
+                home_wait = max(int(settle_ms or 0), raw_cdp.HOME_SETTLE_MS)
+                content = raw.search(site, keyword, settle_ms=home_wait, scroll=scroll)
+                self._warmed.add(raw_cdp.SITES[site].home)
+            else:
+                home = self._take_warmup(url)
+                if home:
+                    raw.navigate(home)
+                    time.sleep(min(1.2, max(0.4, (settle_ms or 800) / 1000.0)))
+                content = raw.fetch(url, settle_ms=max(int(settle_ms or 0), 1500), scroll=scroll)
+        except raw_cdp.RawCDPError as exc:
+            raise BrowserError(f"페이지를 열지 못했습니다: {exc}") from exc
+        self._guard_raw_content(content)
+        return content
+
+    @staticmethod
+    def _guard_raw_content(content: str) -> None:
+        """순수 CDP 로 받은 HTML 이 차단 페이지인지 살핀다(HTTP 상태는 볼 수 없다)."""
+        text = content or ""
+        if len(text) < 500:
+            raise BrowserBlocked("페이지 내용이 거의 비어 있습니다(차단되었을 수 있습니다).")
+        head = text[:5000].lower()
+        if "access denied" in head or "you don't have permission" in head:
+            raise BrowserBlocked(
+                "사이트가 자동 접속을 막았습니다(Access Denied). 잠시 뒤 다시 시도하거나 "
+                "'🌐 네이버·쿠팡 로그인 창 열기'로 한 번 로그인해 두세요."
+            )
 
     def _navigate(self, url: str):
         try:

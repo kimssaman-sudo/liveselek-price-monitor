@@ -22,7 +22,7 @@
 |---|---|
 | 상품 관리 | 상품명, 검색 키워드, 우리 공구가, 제외 키워드, 최소 정상가 필터(공구가의 % 미만 제외), **비교 기준(공구가 이하/미만)**, **배송 조건 필터(전체/무료배송·로켓배송만)**, 감시 주기(30분/1시간/2시간/수동) · `data/products.json` |
 | 네이버 조회 | 공식 쇼핑 검색 API(`/v1/search/shop.json`, 최저가순+정확도순) 우선, 실패/키 없음 시 네이버 쇼핑 검색 페이지의 내장 JSON(`__NEXT_DATA__`/RSC) 및 DOM 수집으로 자동 전환. 배송비·무료배송·로켓배송 문구도 함께 읽음 |
-| 쿠팡 조회 | **이 PC에 설치된 실제 크롬을 `--remote-debugging-port` 로 직접 띄워 CDP 로 접속**(`--no-sandbox`·`--enable-automation` 없음 — 경고 배너·자동화 지문 제거). 설치된 크롬/엣지가 없을 때만 Playwright 크로미움으로 폴백(기본 인자에서 자동화 플래그 제거). 검색 전 네이버·쿠팡 홈을 한 번 거쳐 쿠키 수령(워밍업). headless 선택, 요청 간 3~6초 랜덤 대기, **무료배송·배송비·로켓배송** 표시를 함께 읽음, 차단·시간초과 시 오류만 기록하고 계속 진행 |
+| 쿠팡 조회 | **이 PC에 설치된 실제 크롬을 `--remote-debugging-port` 로 직접 띄워, Playwright 없이 순수 CDP(`core/raw_cdp.py`)로만 접속**(`--no-sandbox`·`--enable-automation` 없음, `Runtime.enable`·`addScriptToEvaluateOnNewDocument` 를 보내지 않음 — 쿠팡 Akamai·네이버 봇 탐지의 사이드채널 제거). 검색은 주소로 바로 들어가지 않고 **홈 → 검색창에 검색어 입력 → Enter → 스크롤** 순서(사람과 같은 동작)로 함. 설치된 크롬/엣지가 없을 때만 Playwright 크로미움으로 폴백(기본 인자에서 자동화 플래그 제거). headless 선택, 요청 간 3~6초 랜덤 대기, **무료배송·배송비·로켓배송** 표시를 함께 읽음, 차단·시간초과 시 오류만 기록하고 계속 진행 |
 | 네이버·쿠팡 로그인 | 사이드바 **🌐 네이버·쿠팡 로그인 창 열기** — `data/browser_profile` 프로필로 보이는 크롬 창을 별도 프로세스로 띄워 네이버 로그인·쿠팡 탭을 열어 줌. 한 번 로그인하면 쿠키·세션이 그 폴더에 남아 다음 점검부터 로그인 상태로 읽음(비밀번호는 저장하지 않음). 네이버가 로그인 화면으로 넘기면 사이드바 버튼을 안내 |
 | 비교·알림 | **배송비를 더한 실구매가**를 우리 공구가와 비교(이하/미만 선택) → 화면 🔴 강조 + 텔레그램 봇/이메일(SMTP) 발송. 알림에 `상품가 + 배송비 = 실구매가`와 배송유형 표시, `(상품·판매처·실구매가)` 기준 쿨다운(기본 12시간) 중복 방지, 테스트 알림 버튼 |
 | 자동 점검 | 앱 실행 중 백그라운드 스레드가 상품별 주기에 맞춰 점검, '지금 바로 전체 점검' 버튼, 이력 표 + CSV 다운로드(상품가·배송비·실구매가·배송유형 포함) |
@@ -45,7 +45,8 @@ liveselek-price-monitor/
 │  ├─ naver_api.py   네이버 공식 쇼핑 검색 API
 │  ├─ naver_shopping.py  네이버 쇼핑 페이지 수집(JSON→RSC→DOM, 배송비 포함)
 │  ├─ coupang.py     쿠팡 검색 결과 파싱(로켓배송·무료배송·배송비)
-│  ├─ browser.py     실제 크롬(CDP) 페이지 수집기(영구 프로필 `data/browser_profile`, 자동화 플래그 없음, 홈 워밍업)
+│  ├─ browser.py     실제 크롬 페이지 수집기(영구 프로필 `data/browser_profile`, 자동화 플래그 없음, 홈 워밍업)
+│  ├─ raw_cdp.py     순수 CDP 클라이언트(표준 라이브러리만으로 RFC 6455 WebSocket, Runtime.enable 없음, 검색창 입력·Enter)
 │  ├─ login_window.py  네이버·쿠팡 로그인 창 별도 프로세스로 띄우기
 │  ├─ notifier.py    텔레그램/SMTP 알림
 │  ├─ monitor.py     점검 오케스트레이션
@@ -97,7 +98,8 @@ python -m pytest -q
 - `tests/test_shipping.py` 배송비 문구 파싱(무료배송/배송비 3,000원/조건부 무료), 실구매가·배송유형 계산
 - `tests/test_naver_api.py` 응답 파싱(mock), 401/429/연결 오류 처리
 - `tests/test_naver_shopping.py` `__NEXT_DATA__`/RSC/DOM 파싱, 배송비·로켓배송 추출, 차단 페이지, 로그인 화면 감지(검색 결과의 로그인 링크와 구분)
-- `tests/test_browser.py` 영구 프로필 경로(`data/browser_profile`), 인위적 헤더·UA 미사용, 브라우저 후보 폴백, 프로필 잠금 안내, 대기·스크롤
+- `tests/test_browser.py` 영구 프로필 경로(`data/browser_profile`), 인위적 헤더·UA 미사용, 브라우저 후보 폴백, 프로필 잠금 안내, 대기·스크롤, 실제 크롬 순수 CDP 우선·검색창 입력 경로
+- `tests/test_raw_cdp.py` RFC 6455 프레임 인코딩(마스킹)·디코딩(조각·핑·큰 메시지), 핸드셰이크, `Runtime.enable` 미호출 검증, 검색창 입력→Enter→스크롤→HTML 흐름과 폴백, 실제 WebSocket 서버와의 송수신
 - `tests/test_login_window.py` 로그인 창 명령줄, 별도 프로세스 띄우기·실패 안내, 두 탭 열기·닫을 때까지 대기
 - `tests/test_coupang.py` 마크업 파싱, 광고 제외, 무료배송·배송비·로켓배송 추출, 차단 감지, 링크 폴백
 - `tests/test_notifier.py` 메시지 구성(상품가+배송비=실구매가), 텔레그램/이메일 성공·실패

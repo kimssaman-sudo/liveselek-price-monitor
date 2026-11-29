@@ -161,12 +161,17 @@ def _parse_by_links(soup: BeautifulSoup, limit: int) -> list[dict]:
 
 
 def search(keyword: str, fetcher, max_items: int = 20) -> list[dict]:
-    """fetcher.html(url) 로 검색 결과를 받아 파싱한다.
+    """검색어로 쿠팡 검색 결과를 받아 파싱한다.
 
-    fetcher 는 browser.PageFetcher 처럼 .html(url, wait_selector=None) 을 가진 객체.
+    fetcher 는 browser.PageFetcher 처럼 .search_html(site, keyword, ...) 또는 .html(url) 을 가진 객체.
+    search_html 이 있으면 검색창에 직접 입력해 검색하고(사람과 같은 동작), 없으면 검색 주소로 바로 들어간다.
     """
     if not str(keyword or "").strip():
         return []
     url = search_url(keyword)
-    html = fetcher.html(url, wait_selector="li.search-product")
+    searcher = getattr(fetcher, "search_html", None)
+    if callable(searcher):
+        html = searcher("coupang", keyword, fallback_url=url, wait_selector="li.search-product")
+    else:
+        html = fetcher.html(url, wait_selector="li.search-product")
     return parse_search_html(html, limit=max_items)

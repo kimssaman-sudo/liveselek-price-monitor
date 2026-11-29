@@ -162,6 +162,39 @@ class FakeSyncPlaywright:
         return self.fake
 
 
+class FakeRawPage:
+    """순수 CDP 로 붙은 페이지(가짜). 검색창 입력 흐름을 기록한다."""
+
+    def __init__(self, html=None, on_close_browser=None):
+        self.html = html if html is not None else "<html><body>" + ("상품 " * 400) + "</body></html>"
+        self.search_calls = []
+        self.fetch_calls = []
+        self.navigated = []
+        self.closed = False
+        self.close_browser_called = False
+        self.on_close_browser = on_close_browser
+
+    def search(self, site, keyword, settle_ms=3000, submit_wait_ms=3500, scroll=True, scroll_wait_ms=1000):
+        self.search_calls.append((site, keyword, settle_ms, scroll))
+        return self.html
+
+    def fetch(self, url, settle_ms=3000, scroll=True, scroll_wait_ms=1000):
+        self.fetch_calls.append((url, settle_ms, scroll))
+        return self.html
+
+    def navigate(self, url):
+        self.navigated.append(url)
+
+    def close_browser(self):
+        self.close_browser_called = True
+        if self.on_close_browser is not None:
+            self.on_close_browser()
+        return True
+
+    def close(self):
+        self.closed = True
+
+
 class FakeProc:
     """크롬 프로세스 대신 쓰는 가짜. returncode 가 None 이면 살아 있다는 뜻."""
 
@@ -216,6 +249,27 @@ def fake_playwright(monkeypatch):
 def no_real_chrome(monkeypatch):
     """이 PC에 설치된 크롬이 없는 상황 — Playwright 폴백 경로만 본다."""
     monkeypatch.setattr(browser, "find_chrome_executable", lambda: None)
+
+
+@pytest.fixture
+def fake_raw_page(monkeypatch):
+    """설치된 크롬에 순수 CDP 로 붙은 상황 — Playwright connect_over_cdp 는 쓰지 않는다."""
+
+    def _install(page=None, connect_error=None):
+        page = page if page is not None else FakeRawPage()
+        calls: dict = {"ports": []}
+
+        def fake_connect(port, timeout=60.0):
+            calls["ports"].append(port)
+            if connect_error:
+                raise connect_error
+            return page
+
+        monkeypatch.setattr(browser, "connect_raw_page", fake_connect)
+        calls["page"] = page
+        return calls
+
+    return _install
 
 
 @pytest.fixture
@@ -293,12 +347,11 @@ def test_warmup_url_for_naver_and_coupang():
     assert browser.warmup_url_for("https://example.com") is None
 
 
-# ---------------------------------------------------------------- 실제 크롬(CDP) 경로
-def test_start_prefers_real_chrome_over_playwright(fake_playwright, fake_cdp_launch):
-    context = FakeContext()
-    cdp_browser = FakeCDPBrowser(context)
-    fake = fake_playwright(cdp_browser=cdp_browser)
-    calls = fake_cdp_launch(cdp_browser=cdp_browser)
+# ---------------------------------------------------------------- 실제 크롬(순수 CDP) 경로
+def test_start_prefers_real_chrome_over_playwright(fake_playwright, fake_raw_page, fake_cdp_launch):
+    fake = fake_playwright()
+    page = fake_raw_page()["page"]
+    calls = fake_cdp_launch()
 
     fetcher = browser.PageFetcher(headless=True)
     fetcher.start()
@@ -308,18 +361,19 @@ def test_start_prefers_real_chrome_over_playwright(fake_playwright, fake_cdp_lau
     assert "--no-sandbox" not in args
     assert "--enable-automation" not in args
     assert "--headless=new" in args
-    assert fake.chromium.connect_calls == ["http://127.0.0.1:9515"]
-    assert fake.chromium.calls == []                       # launch_persistent_context 는 쓰지 않는다
-    assert fetcher.launch_note.startswith("설치된 크롬(CDP)")
-    assert fetcher._page is context.pages[0]
+    assert fake.chromium.connect_calls == []               # Playwright connect_over_cdp 는 쓰지 않는다
+    assert fake.chromium.calls == []                       # launch_persistent_context 도 쓰지 않는다
+    assert fetcher.launch_note.startswith("설치된 크롬(순수 CDP)")
+    assert fetcher._raw is not None
+    assert fetcher._raw.page is page
+    assert fetcher._page is None                            # Playwright 페이지가 없다
     fetcher.close()
 
 
-def test_start_real_chrome_visible_mode_has_no_headless_flag(fake_playwright, fake_cdp_launch):
-    context = FakeContext()
-    cdp_browser = FakeCDPBrowser(context)
-    fake_playwright(cdp_browser=cdp_browser)
-    calls = fake_cdp_launch(cdp_browser=cdp_browser)
+def test_start_real_chrome_visible_mode_has_no_headless_flag(fake_playwright, fake_raw_page, fake_cdp_launch):
+    fake_playwright()
+    fake_raw_page()
+    calls = fake_cdp_launch()
 
     fetcher = browser.PageFetcher(headless=False)
     fetcher.start()
@@ -327,32 +381,30 @@ def test_start_real_chrome_visible_mode_has_no_headless_flag(fake_playwright, fa
     fetcher.close()
 
 
-def test_close_quits_real_chrome_process(fake_playwright, fake_cdp_launch):
-    context = FakeContext()
+def test_close_quits_real_chrome_process(fake_playwright, fake_raw_page, fake_cdp_launch):
+    fake_playwright()
     proc = FakeProc()
-    cdp_browser = FakeCDPBrowser(context, proc=proc)
-    fake_playwright(cdp_browser=cdp_browser)
-    fake_cdp_launch(proc=proc, cdp_browser=cdp_browser)
+    # Browser.close 를 받은 크롬은 스스로 종료한다(가짜 프로세스에 반영)
+    page = FakeRawPage(on_close_browser=lambda: setattr(proc, "returncode", 0))
+    fake_raw_page(page=page)
+    fake_cdp_launch(proc=proc)
 
     fetcher = browser.PageFetcher()
     fetcher.start()
     fetcher.close()
 
-    # 크롬이 스스로 꺼지도록 Browser.close 를 보낸다(쿠키 저장) → 프로세스는 강제 종료하지 않는다
-    assert ("Browser.close", None) in cdp_browser.cdp_messages
+    # Browser.close 로 크롬이 스스로 꺼진다(쿠키 저장) → 프로세스는 강제 종료하지 않는다
+    assert page.close_browser_called is True
     assert proc.terminated is False
-    assert proc.returncode == 0
-    assert cdp_browser.closed is True
-    assert context.closed is True
-    assert fetcher._page is None
+    assert page.closed is True
+    assert fetcher._raw is None
 
 
-def test_close_terminates_chrome_when_it_does_not_quit(fake_playwright, fake_cdp_launch):
-    context = FakeContext()
+def test_close_terminates_chrome_when_it_does_not_quit(fake_playwright, fake_raw_page, fake_cdp_launch):
+    fake_playwright()
     proc = FakeProc()  # Browser.close 를 보내도 계속 살아 있는 상황
-    cdp_browser = FakeCDPBrowser(context, proc=None)  # 프로세스를 모르는 세션 → 종료 요청 안 감
-    fake_playwright(cdp_browser=cdp_browser)
-    fake_cdp_launch(proc=proc, cdp_browser=cdp_browser)
+    fake_raw_page()
+    fake_cdp_launch(proc=proc)
 
     fetcher = browser.PageFetcher()
     fetcher.start()
@@ -361,8 +413,9 @@ def test_close_terminates_chrome_when_it_does_not_quit(fake_playwright, fake_cdp
     assert proc.terminated is True
 
 
-def test_profile_lock_from_real_chrome_is_reported_without_fallback(fake_playwright, fake_cdp_launch):
+def test_profile_lock_from_real_chrome_is_reported_without_fallback(fake_playwright, fake_raw_page, fake_cdp_launch):
     fake = fake_playwright()
+    fake_raw_page()
     proc = FakeProc(returncode=0, stderr_text="ProcessSingleton: User Data Directory is already in use")
     fake_cdp_launch(proc=proc, endpoint_ready=False)
 
@@ -373,8 +426,9 @@ def test_profile_lock_from_real_chrome_is_reported_without_fallback(fake_playwri
     assert fake.chromium.calls == []                       # 폴백도 하지 않는다
 
 
-def test_falls_back_to_playwright_when_real_chrome_cannot_start(fake_playwright, fake_cdp_launch):
+def test_falls_back_to_playwright_when_real_chrome_cannot_start(fake_playwright, fake_raw_page, fake_cdp_launch):
     fake = fake_playwright()
+    fake_raw_page()
     proc = FakeProc(returncode=0, stderr_text="chrome: unknown error")
     fake_cdp_launch(proc=proc, endpoint_ready=False)
 
@@ -386,8 +440,9 @@ def test_falls_back_to_playwright_when_real_chrome_cannot_start(fake_playwright,
     fetcher.close()
 
 
-def test_falls_back_when_cdp_connection_fails(fake_playwright, fake_cdp_launch):
-    fake = fake_playwright(connect_error="connect ECONNREFUSED 127.0.0.1:9515")
+def test_falls_back_when_cdp_connection_fails(fake_playwright, fake_raw_page, fake_cdp_launch):
+    fake = fake_playwright()
+    fake_raw_page(connect_error=browser.raw_cdp.RawCDPError("connect ECONNREFUSED 127.0.0.1:9515"))
     proc = FakeProc()
     fake_cdp_launch(proc=proc)
 
@@ -397,6 +452,13 @@ def test_falls_back_when_cdp_connection_fails(fake_playwright, fake_cdp_launch):
     assert len(fake.chromium.calls) == 1          # 폴백으로 이어서 뜬다
     assert proc.terminated is True                # 붙지 못한 크롬은 정리한다
     fetcher.close()
+
+
+def test_start_does_not_call_add_init_script(fake_playwright, no_real_chrome):
+    """Playwright 폴백에서도 add_init_script(봇 탐지 흔적)를 넣지 않는다."""
+    fake_playwright()
+    with browser.PageFetcher() as fetcher:
+        assert fetcher._context.init_scripts == []
 
 
 # ---------------------------------------------------------------- 영구 프로필(폴백)
@@ -598,3 +660,131 @@ def test_profile_locked_helper():
     assert browser.profile_locked("User Data Directory is already in use")
     assert browser.profile_locked("The profile appears to be in use by another Chromium process")
     assert not browser.profile_locked("chrome 실행 파일을 찾을 수 없습니다")
+
+
+# ---------------------------------------------------------------- 검색창 직접 입력
+@pytest.mark.parametrize("site", ["coupang", "쿠팡", "naver", "naver_shopping", "네이버 쇼핑"])
+def test_search_html_uses_raw_search_box_flow(fake_playwright, fake_raw_page, fake_cdp_launch, site):
+    fake_playwright()
+    page = FakeRawPage()
+    fake_raw_page(page=page)
+    fake_cdp_launch()
+
+    with browser.PageFetcher() as fetcher:
+        html = fetcher.search_html(site, "무선 청소기")
+
+    assert "상품" in html
+    assert len(page.search_calls) == 1
+    used_site, keyword, settle_ms, scroll = page.search_calls[0]
+    assert used_site in ("coupang", "naver")
+    assert keyword == "무선 청소기"
+    assert settle_ms >= browser.raw_cdp.HOME_SETTLE_MS     # 홈에서 3초 이상 기다린다
+    assert scroll is True
+    assert page.fetch_calls == []                            # 주소로 바로 들어가지 않는다
+
+
+def test_search_html_needs_keyword(fake_playwright, fake_raw_page, fake_cdp_launch):
+    fake_playwright()
+    fake_raw_page()
+    fake_cdp_launch()
+    with browser.PageFetcher() as fetcher:
+        with pytest.raises(browser.BrowserError):
+            fetcher.search_html("coupang", "  ")
+
+
+def test_html_with_search_url_types_into_search_box(fake_playwright, fake_raw_page, fake_cdp_launch):
+    """기존 html(url) 호출도 검색 주소면 검색창 입력 흐름을 쓴다(호환)."""
+    fake_playwright()
+    page = FakeRawPage()
+    fake_raw_page(page=page)
+    fake_cdp_launch()
+
+    with browser.PageFetcher() as fetcher:
+        fetcher.html("https://www.coupang.com/np/search?q=청소기")
+
+    assert page.search_calls[0][0] == "coupang"
+    assert page.search_calls[0][1] == "청소기"
+    assert page.fetch_calls == []
+
+
+def test_html_without_keyword_uses_plain_navigation(fake_playwright, fake_raw_page, fake_cdp_launch):
+    fake_playwright()
+    page = FakeRawPage()
+    fake_raw_page(page=page)
+    fake_cdp_launch()
+
+    with browser.PageFetcher() as fetcher:
+        fetcher.html("https://example.com")
+
+    assert page.search_calls == []
+    assert [call[0] for call in page.fetch_calls] == ["https://example.com"]
+
+
+def test_html_raw_visits_site_home_once_for_plain_pages(fake_playwright, fake_raw_page, fake_cdp_launch):
+    fake_playwright()
+    page = FakeRawPage()
+    fake_raw_page(page=page)
+    fake_cdp_launch()
+
+    with browser.PageFetcher() as fetcher:
+        fetcher.html("https://search.shopping.naver.com/search/all")
+
+    assert page.navigated == ["https://www.naver.com"]      # 워밍업은 한 번만
+
+
+def test_search_html_in_playwright_mode_uses_search_url(fake_playwright, no_real_chrome):
+    page = FakePage()
+    fake_playwright(page=page)
+    with browser.PageFetcher() as fetcher:
+        fetcher.search_html("coupang", "청소기")
+
+    assert page.goto_urls[-1] == browser.raw_cdp.SITES["coupang"].search_url("청소기")
+
+
+def test_raw_block_page_is_reported(fake_playwright, fake_raw_page, fake_cdp_launch):
+    fake_playwright()
+    page = FakeRawPage(html="<html><body><h1>Access Denied</h1>" + ("x" * 600) + "</body></html>")
+    fake_raw_page(page=page)
+    fake_cdp_launch()
+
+    with browser.PageFetcher() as fetcher:
+        with pytest.raises(browser.BrowserBlocked) as caught:
+            fetcher.search_html("coupang", "청소기")
+    assert "Access Denied" in str(caught.value)
+
+
+def test_raw_search_flow_visits_home_and_returns_html(fake_raw_page):
+    """RawCDPPage.search 는 홈 → 검색창 입력 → Enter → 스크롤 → HTML 순서로 움직인다."""
+    page = FakeRawPage(html="<html><body>search-product " + ("상품 " * 300) + "</body></html>")
+    raw_page = browser.raw_cdp.RawCDPPage(connection=None)
+    events = []
+    raw_page.navigate = lambda url: events.append(("navigate", url))
+    raw_page.find_node = lambda selectors: 42
+    raw_page.focus = lambda node_id: events.append(("focus", node_id))
+    raw_page.insert_text = lambda text: events.append(("type", text))
+    raw_page.press_enter = lambda: events.append(("enter",))
+    raw_page.scroll = lambda: events.append(("scroll",))
+    raw_page.outer_html = lambda: page.html
+
+    html = raw_page.search("coupang", "청소기", settle_ms=0, submit_wait_ms=0, scroll_wait_ms=0)
+
+    assert html == page.html
+    assert events[0] == ("navigate", "https://www.coupang.com")
+    assert ("type", "청소기") in events
+    assert ("enter",) in events
+    assert ("scroll",) in events
+    assert raw_page.used_search_url_fallback is False
+
+
+def test_raw_search_falls_back_to_search_url_when_box_missing():
+    raw_page = browser.raw_cdp.RawCDPPage(connection=None)
+    events = []
+    raw_page.navigate = lambda url: events.append(url)
+    raw_page.find_node = lambda selectors: 0
+    raw_page.scroll = lambda: None
+    raw_page.outer_html = lambda: "<html>" + ("결과 " * 300) + "</html>"
+
+    raw_page.search("naver", "청소기", settle_ms=0, scroll_wait_ms=0)
+
+    assert events == ["https://shopping.naver.com", "https://search.shopping.naver.com/search/all?query=%EC%B2%AD%EC%86%8C%EA%B8%B0&sort=asc"]
+    assert raw_page.used_search_url_fallback is True
