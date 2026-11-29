@@ -121,6 +121,10 @@ def test_open_login_window_reports_popen_error(monkeypatch):
         ("ProcessSingleton error", "이미 같은 프로필"),
         ("User Data Directory is already in use", "이미 같은 프로필"),
         ("playwright install 해 주세요", "1_처음설치.bat"),
+        (
+            "It looks like you are using Playwright Sync API inside the asyncio loop.",
+            "프로그램을 다시 실행한 뒤 한 번만 다시 눌러 주세요",
+        ),
         ("", "로그인 창을 열지 못했습니다"),
     ],
 )

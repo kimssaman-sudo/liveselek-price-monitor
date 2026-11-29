@@ -83,6 +83,22 @@ class ChromeStartError(BrowserError):
         self.locked = bool(locked)
 
 
+def describe_playwright_error(exc: Exception) -> str:
+    """Playwright 를 띄우다 난 오류 → 사용자에게 보여 줄 문구.
+
+    Streamlit 은 화면 스크립트를 asyncio 루프 안에서 돌리는데, 그 안에서 Playwright Sync API 를 부르면
+    'It looks like you are using Playwright Sync API inside the asyncio loop.' 로 죽는다.
+    순수 CDP 경로는 Playwright 를 아예 쓰지 않으므로 이 문제가 없다 — 폴백에서만 만날 수 있다.
+    """
+    detail = str(exc).strip() or type(exc).__name__
+    if "asyncio" in detail.lower():
+        return (
+            "화면 프로그램 안에서는 Playwright 브라우저를 쓸 수 없습니다. "
+            "크롬(또는 엣지)이 설치되어 있는지 확인한 뒤 1_처음설치.bat 을 다시 실행해 주세요."
+        )
+    return detail
+
+
 def profile_locked(message: str) -> bool:
     """오류 문구가 '프로필이 이미 쓰이고 있음'을 뜻하는지."""
     lowered = str(message or "").lower()
@@ -466,19 +482,14 @@ class PageFetcher:
         return Path(self.profile_dir) if self.profile_dir else paths.browser_profile_dir()
 
     def start(self) -> None:
-        if self._page is not None:
-            return
-        try:
-            from playwright.sync_api import sync_playwright
-        except ImportError as exc:  # pragma: no cover - 설치 안 된 경우
-            raise BrowserUnavailable(
-                "브라우저 도구(playwright)가 설치되어 있지 않습니다. 1_처음설치.bat 을 먼저 실행해 주세요."
-            ) from exc
+        """브라우저를 준비한다. 실제 크롬이 있으면 **Playwright 없이** 순수 CDP 로만 붙고 끝난다.
 
-        try:
-            self._pw = sync_playwright().start()
-        except Exception as exc:  # pragma: no cover
-            raise BrowserUnavailable(f"브라우저를 준비하지 못했습니다: {exc}") from exc
+        Playwright(sync API)는 폴백이 실제로 필요할 때만 `_launch_with_playwright` 안에서 띄운다.
+        Streamlit 처럼 asyncio 루프가 도는 곳에서 순수 CDP 경로가 Playwright 를 건드리면
+        'It looks like you are using Playwright Sync API inside the asyncio loop.' 로 죽는다.
+        """
+        if self._page is not None or self._raw is not None:
+            return
 
         profile = self.profile_path()
         try:
@@ -504,13 +515,34 @@ class PageFetcher:
             else:
                 self._raw = session
                 self.launch_note = f"설치된 크롬(순수 CDP): {Path(session.executable).name}"
+                return  # 순수 CDP 로 끝 — 여기서 Playwright 는 절대 부르지 않는다
 
         if self._raw is None and self._context is None:
             self._launch_with_playwright(notes)
             self._prepare_page()
 
     def _launch_with_playwright(self, notes: list[str]) -> None:
-        """실제 크롬을 못 쓸 때의 폴백 — 내장 크로미움(자동화 플래그 제거)."""
+        """실제 크롬을 못 쓸 때의 폴백 — 내장 크로미움(자동화 플래그 제거).
+
+        Playwright Sync API 를 시작하는 곳은 여기 하나뿐이다(폴백이 정말 필요할 때만).
+        """
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError as exc:  # pragma: no cover - 설치 안 된 경우
+            self.close()
+            raise BrowserUnavailable(
+                "브라우저 도구(playwright)가 설치되어 있지 않습니다. 1_처음설치.bat 을 먼저 실행해 주세요."
+            ) from exc
+
+        if self._pw is None:
+            try:
+                self._pw = sync_playwright().start()
+            except Exception as exc:  # asyncio 루프 안에서 부른 경우도 여기로 온다
+                self.close()
+                raise BrowserUnavailable(
+                    f"브라우저를 준비하지 못했습니다: {describe_playwright_error(exc)}"
+                ) from exc
+
         errors: list[str] = list(notes)
         locked = False
         for options in ({"channel": "chrome"}, {"channel": "chromium"}, {}, {"channel": "msedge"}):

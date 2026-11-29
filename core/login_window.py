@@ -67,6 +67,11 @@ def explain_failure(text: str) -> str:
         )
     if "playwright" in lowered and ("not found" in lowered or "executable" in lowered or "install" in lowered):
         return "브라우저 도구가 설치되어 있지 않습니다. 1_처음설치.bat 을 다시 실행해 주세요."
+    if "asyncio loop" in lowered:
+        return (
+            "로그인 창을 여는 중 브라우저 도구가 프로그램 화면과 충돌했습니다. "
+            "프로그램을 다시 실행한 뒤 한 번만 다시 눌러 주세요."
+        )
     detail = ""
     for line in reversed(raw.strip().splitlines()):
         line = line.strip()
@@ -136,6 +141,11 @@ def run(profile_dir: str) -> int:
 
     점검용 브라우저(PageFetcher)와 같은 방식 — 설치된 실제 크롬을 자동화 플래그 없이 띄워 CDP 로 붙는다.
     설치된 크롬이 없을 때만 Playwright 내장 크로미움으로 폴백한다(이때도 자동화 플래그는 빼 낸다).
+
+    여기서 Playwright Sync API 를 써도 되는 이유: 이 함수는 app.py 가 `subprocess.Popen` 으로 띄우는
+    **별도 프로세스**에서만 돈다(Streamlit 화면 스크립트의 asyncio 루프 밖). 그래서
+    'Playwright Sync API inside the asyncio loop' 오류가 나지 않는다. 본체 쪽은 core/browser.py 의
+    PageFetcher 가 순수 CDP 를 먼저 쓰도록 고쳐 두었다.
     """
     try:
         from playwright.sync_api import sync_playwright

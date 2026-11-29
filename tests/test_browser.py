@@ -370,6 +370,88 @@ def test_start_prefers_real_chrome_over_playwright(fake_playwright, fake_raw_pag
     fetcher.close()
 
 
+def test_start_raw_cdp_does_not_call_sync_playwright(fake_raw_page, fake_cdp_launch, monkeypatch):
+    """순수 CDP 로 붙을 때는 sync_playwright() 를 아예 부르지 않는다.
+
+    Streamlit 은 화면 스크립트를 asyncio 루프 안에서 돌리므로, 그 안에서 Playwright Sync API 를
+    부르면 'It looks like you are using Playwright Sync API inside the asyncio loop.' 로 죽는다.
+    순수 CDP 경로는 Playwright 를 쓰지 않으므로 이 오류가 날 수 없다.
+    """
+    import playwright.sync_api as sync_api
+
+    calls = []
+
+    def must_not_start():
+        calls.append("sync_playwright")
+        raise AssertionError("순수 CDP 경로에서 sync_playwright() 를 불렀습니다")
+
+    monkeypatch.setattr(sync_api, "sync_playwright", must_not_start)
+    page = fake_raw_page()["page"]
+    fake_cdp_launch()
+
+    fetcher = browser.PageFetcher()
+    fetcher.start()
+    fetcher.search_html("naver", "청소기")
+    fetcher.close()
+
+    assert calls == []
+    assert page.search_calls != []
+
+
+def test_start_succeeds_inside_running_asyncio_loop(fake_raw_page, fake_cdp_launch, monkeypatch):
+    """asyncio 루프가 도는 중(Streamlit 화면 스크립트)에도 순수 CDP 시작은 그대로 된다."""
+    import asyncio
+
+    import playwright.sync_api as sync_api
+
+    def raise_inside_loop():
+        raise RuntimeError("It looks like you are using Playwright Sync API inside the asyncio loop.")
+
+    monkeypatch.setattr(sync_api, "sync_playwright", raise_inside_loop)
+    fake_raw_page()
+    fake_cdp_launch()
+
+    async def run_once():
+        fetcher = browser.PageFetcher()
+        fetcher.start()
+        assert fetcher._raw is not None
+        fetcher.close()
+
+    asyncio.run(run_once())  # 예외 없이 끝나야 한다
+
+
+def test_start_twice_reuses_the_same_raw_chrome(fake_playwright, fake_raw_page, fake_cdp_launch):
+    fake_playwright()
+    fake_raw_page()
+    fake_cdp_launch()
+
+    fetcher = browser.PageFetcher()
+    fetcher.start()
+    first = fetcher._raw
+    fetcher.start()
+
+    assert fetcher._raw is first                     # 크롬을 또 띄우지 않는다
+    fetcher.close()
+
+
+def test_fallback_playwright_asyncio_error_is_explained_in_korean(no_real_chrome, monkeypatch):
+    """폴백에서 asyncio 루프 오류를 만나면 영어 원문 대신 한국어 안내를 보여 준다."""
+    import playwright.sync_api as sync_api
+
+    class Manager:
+        def start(self):
+            raise RuntimeError("It looks like you are using Playwright Sync API inside the asyncio loop.")
+
+    monkeypatch.setattr(sync_api, "sync_playwright", lambda: Manager())
+
+    with pytest.raises(browser.BrowserUnavailable) as caught:
+        browser.PageFetcher().start()
+
+    message = str(caught.value)
+    assert "화면 프로그램 안에서는 Playwright 브라우저를 쓸 수 없습니다" in message
+    assert "asyncio loop" not in message
+
+
 def test_start_real_chrome_visible_mode_has_no_headless_flag(fake_playwright, fake_raw_page, fake_cdp_launch):
     fake_playwright()
     fake_raw_page()
