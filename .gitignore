@@ -1,0 +1,29 @@
+# ── 개인 데이터: 상품 목록·설정(알림 비밀번호 포함)·점검이력·백업 ──
+#    data/browser_profile/ 에는 네이버·쿠팡 로그인 쿠키가 들어 있으므로 절대 올리지 않는다.
+data/
+
+# ── 파이썬 실행 환경 ──
+.venv/
+venv/
+env/
+
+# ── 캐시 ──
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ── 로그 ──
+*.log
+
+# ── 개인 환경 파일 ──
+.env
+.env.*
+*.local
+
+# ── OS 잡동사니 ──
+Thumbs.db
+desktop.ini
+.DS_Store

@@ -1,0 +1,136 @@
+# 리브셀렉 공구 최저가 감시 (LiveSelek Price Monitor)
+
+리브셀렉(인스타그램 공동구매 중개) 공구 상품의 경쟁 가격을 네이버 쇼핑과 쿠팡에서 찾아,
+**배송비까지 더한 실구매가**가 우리 공구가 이하(또는 미만)인 상품이 나오면 화면에 빨갛게 표시하고
+텔레그램·이메일로 알려 주는 윈도우용 프로그램입니다.
+제3자 유료 서비스를 쓰지 않습니다(모두 무료 기능).
+
+## 윈도우에서 시작하기 (비개발자용)
+
+1. `1_처음설치.bat` 두 번 클릭
+   - 파이썬 확인(없으면 python.org 안내) → `.venv` 생성 → `pip install -r requirements.txt` → `playwright install chromium`
+   - 한글 깨짐 방지를 위해 `chcp 65001` 적용
+2. `2_프로그램실행.bat` 두 번 클릭
+   - `.venv` 활성화 후 `streamlit run app.py` 실행, 브라우저 자동 오픈(`http://localhost:8501`)
+3. 자세한 사용법은 **사용설명서.txt** 참고
+
+압축 해제 시 한글 파일명이 깨지는 경우를 위해 `install.bat` / `run.bat`(영문)을 함께 넣었습니다.
+
+## 기능
+
+| 기능 | 내용 |
+|---|---|
+| 상품 관리 | 상품명, 검색 키워드, 우리 공구가, 제외 키워드, 최소 정상가 필터(공구가의 % 미만 제외), **비교 기준(공구가 이하/미만)**, **배송 조건 필터(전체/무료배송·로켓배송만)**, 감시 주기(30분/1시간/2시간/수동) · `data/products.json` |
+| 네이버 조회 | 공식 쇼핑 검색 API(`/v1/search/shop.json`, 최저가순+정확도순) 우선, 실패/키 없음 시 네이버 쇼핑 검색 페이지의 내장 JSON(`__NEXT_DATA__`/RSC) 및 DOM 수집으로 자동 전환. 배송비·무료배송·로켓배송 문구도 함께 읽음 |
+| 쿠팡 조회 | Playwright Chromium(headless 선택, 실제 UA, 요청 간 3~6초 랜덤 대기)으로 검색 결과 상위 상품 파싱, **무료배송·배송비·로켓배송** 표시를 함께 읽음, 차단·시간초과 시 오류만 기록하고 계속 진행 |
+| 네이버·쿠팡 로그인 | 사이드바 **🌐 네이버·쿠팡 로그인 창 열기** — `data/browser_profile` 프로필로 보이는 크롬 창을 별도 프로세스로 띄워 네이버 로그인·쿠팡 탭을 열어 줌. 한 번 로그인하면 쿠키·세션이 그 폴더에 남아 다음 점검부터 로그인 상태로 읽음(비밀번호는 저장하지 않음). 네이버가 로그인 화면으로 넘기면 사이드바 버튼을 안내 |
+| 비교·알림 | **배송비를 더한 실구매가**를 우리 공구가와 비교(이하/미만 선택) → 화면 🔴 강조 + 텔레그램 봇/이메일(SMTP) 발송. 알림에 `상품가 + 배송비 = 실구매가`와 배송유형 표시, `(상품·판매처·실구매가)` 기준 쿨다운(기본 12시간) 중복 방지, 테스트 알림 버튼 |
+| 자동 점검 | 앱 실행 중 백그라운드 스레드가 상품별 주기에 맞춰 점검, '지금 바로 전체 점검' 버튼, 이력 표 + CSV 다운로드(상품가·배송비·실구매가·배송유형 포함) |
+| 자동 업데이트 | 사이드바 하단 **🔄 업데이트 받기** 버튼 한 번으로 GitHub(`kimssaman-sudo/liveselek-price-monitor`) main 브랜치 최신 커밋을 받아 적용. `git` 없이 `urllib`+`zipfile`만 사용, `data/`·`.venv/`·로그는 건드리지 않고 바뀈는 파일은 `data/backup/updates/` 에 백업, 적용 SHA는 `data/.version` |
+
+## 폴더 구조
+
+```
+liveselek-price-monitor/
+├─ 1_처음설치.bat / install.bat      설치
+├─ 2_프로그램실행.bat / run.bat      실행
+├─ 사용설명서.txt / README.md
+├─ requirements.txt
+├─ app.py                            Streamlit 화면
+├─ core/
+│  ├─ paths.py       데이터 경로
+│  ├─ storage.py     JSON 저장(설정·상품·이력·알림기록, 원자적 쓰기)
+│  ├─ filters.py     제외 키워드·최소 정상가·비교 기준(이하/미만)·배송 조건 필터·실구매가 비교
+│  ├─ shipping.py    배송비·배송유형 해석, 실구매가(상품가+배송비) 계산
+│  ├─ naver_api.py   네이버 공식 쇼핑 검색 API
+│  ├─ naver_shopping.py  네이버 쇼핑 페이지 수집(JSON→RSC→DOM, 배송비 포함)
+│  ├─ coupang.py     쿠팡 검색 결과 파싱(로켓배송·무료배송·배송비)
+│  ├─ browser.py     Playwright 페이지 수집기(영구 프로필 `data/browser_profile`, 크롬 기본 헤더)
+│  ├─ login_window.py  네이버·쿠팡 로그인 창 별도 프로세스로 띄우기
+│  ├─ notifier.py    텔레그램/SMTP 알림
+│  ├─ monitor.py     점검 오케스트레이션
+│  ├─ scheduler.py   주기 실행 스레드
+│  ├─ updater.py     1클릭 자동 업데이트(GitHub 최신 커밋 확인·압축본 적용, data/ 보존)
+│  └─ logs.py        로그 설정
+├─ data/             (실행하면 생성) products.json, settings.json, history.json, browser_profile/ …
+└─ tests/            pytest 단위 테스트 + fixtures
+```
+
+## 데이터 형식
+
+`data/products.json`
+```json
+[
+  {
+    "id": "a1b2c3d4e5",
+    "name": "샤오미 무선 핸디 청소기",
+    "keyword": "샤오미 미지아 무선 청소기",
+    "our_price": 39900,
+    "exclude_keywords": "사은품,리필,케이스",
+    "min_price_enabled": true,
+    "min_price_ratio": 40,
+    "compare_mode": "le",
+    "shipping_filter": "all",
+    "interval_minutes": 60,
+    "enabled": true,
+    "memo": "",
+    "created_at": "2026-11-29T14:00:00+09:00"
+  }
+]
+```
+
+`data/history.json` 항목: `time, product, status, naver, coupang, lowest_product_price, lowest_shipping_fee, lowest_price(실구매가), lowest_shipping_type, lowest_mall, hits, alert, note`
+
+- `compare_mode`: `le`(공구가 이하, 기본) / `lt`(공구가 미만)
+- `shipping_filter`: `all`(전체, 기본) / `free`(무료배송·로켓배송만)
+- `shipping_fee`: 원 단위 정수, `0`은 무료배송, `null`은 배송비 미확인(화면에 `배송비 별도확인`)
+- `total_price`(실구매가) = `price` + (`shipping_fee` or 0)
+
+## 개발자용: 테스트
+
+```bash
+python -m pip install -r requirements.txt pytest
+python -m pytest -q
+```
+
+- `tests/test_filters.py` 제외 키워드·최소 정상가·이하/미만 경계값·실구매가 비교·배송 조건 필터
+- `tests/test_shipping.py` 배송비 문구 파싱(무료배송/배송비 3,000원/조건부 무료), 실구매가·배송유형 계산
+- `tests/test_naver_api.py` 응답 파싱(mock), 401/429/연결 오류 처리
+- `tests/test_naver_shopping.py` `__NEXT_DATA__`/RSC/DOM 파싱, 배송비·로켓배송 추출, 차단 페이지, 로그인 화면 감지(검색 결과의 로그인 링크와 구분)
+- `tests/test_browser.py` 영구 프로필 경로(`data/browser_profile`), 인위적 헤더·UA 미사용, 브라우저 후보 폴백, 프로필 잠금 안내, 대기·스크롤
+- `tests/test_login_window.py` 로그인 창 명령줄, 별도 프로세스 띄우기·실패 안내, 두 탭 열기·닫을 때까지 대기
+- `tests/test_coupang.py` 마크업 파싱, 광고 제외, 무료배송·배송비·로켓배송 추출, 차단 감지, 링크 폴백
+- `tests/test_notifier.py` 메시지 구성(상품가+배송비=실구매가), 텔레그램/이메일 성공·실패
+- `tests/test_monitor.py` 알림 판정, 배송비로 공구가를 넘는 사례, 이하/미만 경계, 배송 조건 필터, 이력·CSV, 오류 시 계속 진행, 주기 계산
+- `tests/test_storage.py` 설정 병합, JSON 원자적 저장, CSV
+- `tests/test_app_smoke.py` Streamlit 화면이 오류 없이 뜨는지
+- `tests/test_updater.py` 업데이트 대상 파일 필터링(data/·.venv/·로그 제외), zip 적용 시 `data/` 보존, 버전 기록, 백업, 손상 압축본·경로 이탈 처리
+
+## 업데이트 받기
+
+사이드바 맨 아래의 **🔄 업데이트 받기**를 누르면 GitHub 저장소의 `main` 최신 커밋을 확인하고,
+새 버전이 있으면 압축본(zipball)을 받아 프로그램 파일만 덮어씁니다.
+
+- 저장소: `https://github.com/kimssaman-sudo/liveselek-price-monitor` (public — 내 PC에서 별도 로그인/토큰 없이 동작)
+- 최신 커밋 SHA: `https://api.github.com/repos/kimssaman-sudo/liveselek-price-monitor/commits/main`
+- 코드 압축본: `https://github.com/kimssaman-sudo/liveselek-price-monitor/archive/refs/heads/main.zip`
+- 건드리지 않는 것: `data/`, `.venv/`, `venv/`, `__pycache__/`, `.git/`, `.pytest_cache/`, `*.log`, `*.pyc`, `.env`
+- 덮어쓰는 파일은 먼저 `data/backup/updates/<YYYYMMDD-HHMMSS>/` 에 백업
+- 적용한 커밋 SHA는 `data/.version`(JSON: `sha`, `applied_at`, `source`, `repo`)에 기록
+- 업데이트 후에는 검은 창을 닫고 `2_프로그램실행.bat` 을 다시 실행
+
+## 알려진 한계
+
+- 네이버 **공식 쇼핑 검색 API는 2026-07-31 종료**되었습니다(개발자센터 공지, 대체 API 없음).
+  프로그램은 키 없이도 페이지 수집으로 동작하며, 키가 살아 있으면 API를 먼저 씁니다.
+- 네이버 쇼핑·쿠팡은 자동 접속을 자주 막습니다. 차단 시 해당 회차는 '오류'로 기록하고
+  다음 상품/다음 주기로 넘어갑니다. '브라우저 창 보이기'로 성공률을 높일 수 있습니다.
+- 네이버 쇼핑은 로그인하지 않은 브라우저를 로그인 화면으로 넘기는 일이 있습니다.
+  이때는 사이드바의 **🌐 네이버·쿠팡 로그인 창 열기**로 한 번만 로그인해 두면 됩니다.
+  로그인 상태는 `data/browser_profile/` 의 쿠키로만 남고 비밀번호는 저장하지 않습니다.
+- 프로필 하나를 두 프로세스가 동시에 쓸 수는 없습니다. 로그인 창이 열려 있는 동안 점검은
+  '이미 같은 프로필로 열린 크롬 창이 있습니다' 로 한 회차를 건너뛰고, 창을 닫으면 다시 돕니다.
+- 가격은 사이트에 표시된 상품가와 배송비를 읽어 더한 값입니다. 쿠폰·카드할인이 추가로 붙으면 실제 결제액은 더 낮을 수 있고,
+  배송비를 표시하지 않은 상품은 `배송비 별도확인`으로 남겨 실제 금액과 차이가 날 수 있습니다.
+  로켓배송은 무료배송으로 봅니다(유료 로켓 옵션은 구분하지 않음).
+- 자동 감시는 프로그램(검은 창)이 켜져 있는 동안만 동작합니다.
