@@ -417,3 +417,14 @@ def test_history_tab_has_filters_and_csv(app_test):
     assert app_test.selectbox(key="hist_product") is not None
     assert app_test.selectbox(key="hist_status") is not None
     assert len(app_test.dataframe) >= 1
+
+
+def test_main_block_is_centered_when_sidebar_toggles(app_test):
+    """사이드바를 열든 닫든 본문이 화면 가운데 같은 폭으로 놓이도록 하는 CSS가 들어 있는가."""
+    app_test.run()
+    assert not app_test.exception
+    css = "\n".join(str(block.value) for block in app_test.markdown)
+    assert "stMainBlockContainer" in css
+    assert "max-width:1120px" in css
+    assert "margin-left:auto !important" in css
+    assert "margin-right:auto !important" in css

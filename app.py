@@ -67,7 +67,15 @@ CSS = """
   --ls-ink:#1f2328; --ls-muted:#6b7280; --ls-line:#e6e8ec;
   --ls-soft:#f8fafc; --ls-red:#dc2626; --ls-amber:#b45309; --ls-green:#15803d;
 }
-[data-testid="stMainBlockContainer"]{padding-top:1.6rem; padding-bottom:3rem; max-width:1180px;}
+/* 본문 폭·가운데 정렬: Streamlit 버전에 따라 본문 상자가 왼쪽에 붙어 보인다(사이드바를 닫으면 더 두드러진다).
+   양쪽 여백을 auto 로 고정해 열든 닫든 화면 가운데에 같은 폭으로 둔다. */
+.block-container,
+[data-testid="stMainBlockContainer"]{
+  max-width:1120px;
+  margin-left:auto !important;
+  margin-right:auto !important;
+  padding:1.5rem 2rem 3rem 2rem;
+}
 header[data-testid="stHeader"]{background:transparent; height:auto;}
 [data-testid="stToolbar"], [data-testid="stDecoration"], [data-testid="stStatusWidget"],
 #MainMenu, footer{display:none !important;}
