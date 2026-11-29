@@ -528,15 +528,16 @@ def test_naver_check_message_mentions_captcha_pass(monkeypatch):
     assert "자동 접속 확인" in info["message"]
 
 
-def test_naver_check_message_mentions_alternate_route(monkeypatch):
-    """쇼핑이 막혀 통합검색으로 읽었으면 점검 기록에도 그 사실이 남는다."""
+def test_naver_check_message_has_no_route_note(monkeypatch):
+    """통합검색이 1순위가 되어 '쇼핑이 막혀 통합검색에서 읽었습니다' 안내는 남기지 않는다."""
 
     class FakeFetcher:
         captcha_note = ""
 
-    def fake_search(keyword, f, limit=30, notes=None):
-        if notes is not None:
-            notes.append(monitor.naver_shopping.ROUTE_NOTE_NEXEARCH)
+    calls = []
+
+    def fake_search(keyword, f, limit=30):
+        calls.append(keyword)
         return naver_items()
 
     monkeypatch.setattr(monitor.naver_shopping, "search", fake_search)
@@ -547,5 +548,6 @@ def test_naver_check_message_mentions_alternate_route(monkeypatch):
     items, info = monitor._collect_naver(make_product(), settings, ctx)
 
     assert len(items) == len(naver_items())
-    assert "통합검색" in info["message"]
     assert info["status"] == "ok"
+    assert info["message"] == ""
+    assert calls == [make_product()["keyword"]]

@@ -84,6 +84,7 @@ class FakeCDP:
         html_sequence=None,
         enter_url=None,
         current_url="about:blank",
+        outer_html_failures=0,
     ):
         self.calls = []
         self.closed = False
@@ -110,6 +111,8 @@ class FakeCDP:
         self.history = [str(current_url)]
         #: 마지막으로 입력한 검색어(Enter 뒤 검색 주소를 만들 때 쓴다).
         self.last_text = ""
+        #: 앞에서부터 이 횟수만큼 DOM.getOuterHTML 이 수신 시간 초과(CDPTimeout)를 낸다.
+        self.outer_html_failures = int(outer_html_failures)
 
     def _search_url_for_current_site(self) -> str:
         key = raw_cdp.site_for_url(self.history[-1])
@@ -117,7 +120,7 @@ class FakeCDP:
             return raw_cdp.SITES[key].search_url(self.last_text)
         return self.history[-1]
 
-    def send(self, method, params=None):
+    def send(self, method, params=None, timeout=None):
         self.calls.append((method, params))
         params = params or {}
         if method == "DOM.getDocument":
@@ -148,6 +151,9 @@ class FakeCDP:
             self.insert_failures -= 1
             raise raw_cdp.CDPProtocolError("Input.insertText 실패: Element is not focusable")
         if method == "DOM.getOuterHTML":
+            if self.outer_html_failures > 0:
+                self.outer_html_failures -= 1
+                raise raw_cdp.CDPTimeout("브라우저 응답을 기다리다 시간이 초과했습니다.")
             if self.html_sequence:
                 # 마지막 항목은 계속 그대로 돌려준다(그 뒤로 바뀌지 않는 상황).
                 self.html = self.html_sequence.pop(0) if len(self.html_sequence) > 1 else self.html_sequence[0]
@@ -381,6 +387,65 @@ def test_cdp_connection_raises_on_error_reply():
     assert "No node" in str(caught.value)
 
 
+class TimeoutThenReplyClient(FakeWSClient):
+    """처음 몇 번은 수신 시간 초과를 내고 그 뒤에 답을 준다(느리게 응답하는 크롬)."""
+
+    def __init__(self, timeouts=1, replies=None):
+        super().__init__(replies=replies)
+        self.timeouts = int(timeouts)
+        self.recv_calls = 0
+
+    def recv_text(self):
+        self.recv_calls += 1
+        if self.timeouts > 0:
+            self.timeouts -= 1
+            raise raw_cdp.CDPTimeout("브라우저 응답을 기다리다 시간이 초과했습니다.")
+        return super().recv_text()
+
+
+def test_cdp_connection_waits_once_more_when_reply_is_late():
+    """한 번 수신 시간 초과가 나도 메시지를 다시 보내지 않고 '받기'만 한 번 더 한다."""
+    client = TimeoutThenReplyClient(replies=[json.dumps({"id": 1, "result": {"root": {"nodeId": 1}}})])
+    connection = raw_cdp.CDPConnection(client=client)
+
+    assert connection.send("DOM.getDocument", {"depth": 0}) == {"root": {"nodeId": 1}}
+    assert connection.timeout_recoveries == 1
+    assert len(client.sent) == 1          # 같은 명령을 두 번 보내지 않는다
+    assert client.recv_calls == 2
+
+
+def test_cdp_connection_gives_up_after_one_recovery():
+    client = TimeoutThenReplyClient(timeouts=5, replies=[])
+    connection = raw_cdp.CDPConnection(client=client)
+
+    with pytest.raises(raw_cdp.CDPTimeout) as caught:
+        connection.send("DOM.getOuterHTML", {"nodeId": 1})
+
+    assert "시간이 초과" in str(caught.value)
+    assert client.recv_calls == 2         # 처음 + 안전 재시도 한 번까지만
+
+
+def test_reader_keeps_partial_frame_after_timeout():
+    """시간 초과로 끊겨도 이미 받은 조각은 남겨 둔다 — 다시 기다리면 이어서 읽을 수 있다."""
+    import socket as socket_module
+
+    class ChoppySocket:
+        def __init__(self):
+            self.steps = [b"\x81", socket_module.timeout("timed out"), b"\x03"]
+
+        def recv(self, size):
+            step = self.steps.pop(0)
+            if isinstance(step, Exception):
+                raise step
+            return step
+
+    reader = raw_cdp._Reader(ChoppySocket())
+
+    with pytest.raises(raw_cdp.CDPTimeout):
+        reader.read_exact(2)
+    assert reader.read_exact(2) == b"\x81\x03"
+
+
 # ---------------------------------------------------------------- 검색창 입력 흐름
 def test_search_types_keyword_and_presses_enter():
     cdp = FakeCDP()
@@ -401,9 +466,9 @@ def test_search_types_keyword_and_presses_enter():
     assert key_events[0]["key"] == "Enter"
     assert key_events[0]["windowsVirtualKeyCode"] == 13
     assert cdp.params_for("Input.dispatchMouseEvent")[0]["type"] == "mouseWheel"
-    # HTML 은 depth=-1 문서 트리에서 getOuterHTML 로 읽는다
+    # HTML 은 문서 루트(depth=0)를 받은 뒤 DOM.getOuterHTML 로 읽는다(무거운 페이지 대비)
     doc_calls = cdp.params_for("DOM.getDocument")
-    assert doc_calls[-1]["depth"] == -1
+    assert doc_calls[-1]["depth"] == 0
     assert "DOM.getOuterHTML" in methods
     assert page.used_search_url_fallback is False
 
@@ -774,6 +839,49 @@ def test_coupang_page_does_not_wait_for_captcha_marker():
     assert slept == []
 
 
+def test_search_waits_for_late_results_instead_of_reloading():
+    """Enter 직후 결과가 비어 있어도 잠깐 기다렸다 다시 읽어, 같은 주소로 다시 이동하지 않는다."""
+    loading = "<html><body>" + ("로딩 중 " * 100) + "</body></html>"
+    loaded = '<html><body><ul><li class="search-product">상품</li></ul></body></html>'
+    cdp = FakeCDP(html_sequence=[loading, loaded], input_nodes=[11])
+    slept = []
+    page = raw_cdp.RawCDPPage(cdp, sleep=slept.append)
+
+    html = page.search("coupang", "청소기", settle_ms=1000, submit_wait_ms=0, scroll=False)
+
+    assert "search-product" in html
+    assert [params["url"] for params in cdp.params_for("Page.navigate")] == ["https://www.coupang.com"]
+    assert raw_cdp.RESULT_RECHECK_MS / 1000.0 in slept
+    assert page.used_search_url_fallback is False
+
+
+def test_search_keeps_html_when_recheck_times_out():
+    """결과 확인 중 다시 읽다 시간 초과가 나도 이미 읽은 HTML 로 계속한다(오류로 버리지 않는다)."""
+
+    class LateTimeoutCDP(FakeCDP):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.html_reads = 0
+
+        def send(self, method, params=None, timeout=None):
+            if method == "DOM.getOuterHTML":
+                self.html_reads += 1
+                if self.html_reads > 1:
+                    raise raw_cdp.CDPTimeout("브라우저 응답을 기다리다 시간이 초과했습니다.")
+            return super().send(method, params, timeout=timeout)
+
+    cdp = LateTimeoutCDP(
+        html="<html><body>" + ("로딩 " * 200) + "</body></html>",
+        input_nodes=[11],
+        current_url="https://www.coupang.com/",
+    )
+    page = raw_cdp.RawCDPPage(cdp, sleep=lambda _s: None)
+
+    html = page.search("coupang", "청소기", settle_ms=1000, submit_wait_ms=0, scroll=False)
+
+    assert "로딩" in html                   # 마지막으로 읽은 HTML 을 돌려준다
+
+
 def test_navigate_enables_page_only_once():
     cdp = FakeCDP()
     page = raw_cdp.RawCDPPage(cdp)
@@ -784,10 +892,80 @@ def test_navigate_enables_page_only_once():
     assert cdp.methods().count("Page.navigate") == 2
 
 
-def test_outer_html_uses_full_document_tree():
+def test_outer_html_reads_root_only():
+    """HTML 은 문서 트리 전체(depth=-1)가 아니라 루트(depth=0) + getOuterHTML 로 읽는다.
+
+    depth=-1 은 쿠팡처럼 노드가 많은 페이지에서 응답이 수 MB 로 커져 60초 넘게 조용해지고
+    '브라우저 응답을 기다리다 시간이 초과했습니다' 로 버려졌다.
+    """
     cdp = FakeCDP(html="<html><body>전체</body></html>")
     assert raw_cdp.RawCDPPage(cdp).outer_html() == "<html><body>전체</body></html>"
-    assert cdp.params_for("DOM.getDocument")[-1]["depth"] == -1
+    assert cdp.params_for("DOM.getDocument")[-1]["depth"] == 0
+    assert cdp.params_for("DOM.getOuterHTML")[-1] == {"nodeId": 1}
+
+
+def test_outer_html_waits_longer_than_plain_commands():
+    """HTML 읽기는 기본 응답 여유보다 넉넉하게(HTML_READ_TIMEOUT) 기다린다."""
+    assert raw_cdp.HTML_READ_TIMEOUT > raw_cdp.RESPONSE_TIMEOUT
+
+    cdp = FakeCDP(html="<html><body>전체</body></html>")
+    seen = []
+
+    class RecordingConnection:
+        def __init__(self, inner):
+            self.inner = inner
+            self.timeouts = []
+
+        def send(self, method, params=None, timeout=None):
+            seen.append((method, timeout))
+            return self.inner.send(method, params, timeout=timeout)
+
+        def set_timeout(self, seconds):
+            self.timeouts.append(seconds)
+
+        def close(self):
+            pass
+
+    connection = RecordingConnection(cdp)
+    raw_cdp.RawCDPPage(connection, timeout=60.0).outer_html()
+
+    assert connection.timeouts[0] == raw_cdp.HTML_READ_TIMEOUT
+    assert connection.timeouts[-1] == 60.0          # 읽고 나면 원래 여유로 돌려 놓는다
+    assert all(timeout == raw_cdp.HTML_READ_TIMEOUT for _method, timeout in seen)
+
+
+def test_outer_html_reads_again_after_one_timeout():
+    """브라우저가 한 번 늦게 답해도(수신 시간 초과) 버리지 않고 한 번 더 읽어 살린다."""
+    cdp = FakeCDP(html="<html><body>상품 목록</body></html>", outer_html_failures=1)
+    slept = []
+    page = raw_cdp.RawCDPPage(cdp, sleep=slept.append)
+
+    html = page.outer_html()
+
+    assert html == "<html><body>상품 목록</body></html>"
+    assert slept == [raw_cdp.HTML_RETRY_WAIT_MS / 1000.0]
+    assert cdp.methods().count("DOM.getOuterHTML") == 2
+
+
+def test_outer_html_gives_up_after_retrying():
+    """계속 응답이 없으면 시간 초과 이유를 담아 한 번만 알린다(무한 재시도 없음)."""
+    cdp = FakeCDP(html="<html></html>", outer_html_failures=5)
+    page = raw_cdp.RawCDPPage(cdp, sleep=lambda _s: None)
+
+    with pytest.raises(raw_cdp.RawCDPError) as caught:
+        page.outer_html()
+
+    assert "시간이 초과" in str(caught.value)
+    assert cdp.methods().count("DOM.getOuterHTML") == 2      # 처음 + 한 번 더
+
+
+def test_outer_html_never_swallows_forbidden_method_error():
+    class ForbiddenCDP(FakeCDP):
+        def send(self, method, params=None, timeout=None):
+            raise raw_cdp.CDPForbiddenMethod("금지된 메서드")
+
+    with pytest.raises(raw_cdp.CDPForbiddenMethod):
+        raw_cdp.RawCDPPage(ForbiddenCDP(), sleep=lambda _s: None).outer_html()
 
 
 def test_fetch_navigates_without_search_box():

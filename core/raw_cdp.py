@@ -32,6 +32,15 @@ Enter 를 믿었는데 결과가 열리지 않았을 때도 같은 폴백을 한
 로그인 화면 등 다른 곳으로 튀었으면) 검색 주소로 직접 이동하고, 주소는 결과인데 결과 표시가 없으면
 (개편된 화면 구조) 한 번 더 같은 주소로 들어가 본다.
 
+느린 페이지(쿠팡)에서 시간 초과로 버리지 않기
+쿠팡은 이미지·추적 스크립트가 늦게 끝나 문서가 무겁고, 브라우저가 HTML 을 만들어 보내기까지
+20~30초 넘게 조용할 때가 있다. 그래서 ① 문서 트리는 루트만(``depth=0``) 받고
+``DOM.getOuterHTML`` 로 HTML 만 받아 응답을 가볍게 하며, ② HTML 읽기에는 더 넉넉한
+응답 여유(``HTML_READ_TIMEOUT``)를 주고, ③ 응답이 한 번 늦어도(수신 시간 초과) 소켓을
+그대로 둔 채 한 번 더 기다린다(``CDPConnection.send``·``RawCDPPage.outer_html``).
+Enter 뒤 결과 표시가 아직 없으면 잠깐 기다렸다 몇 번 더 읽어(``_settle_results``) 느린
+렌더링을 기다리며, 그래도 HTML 이 이미 읽혔다면 시간 초과 오류로 버리지 않고 그 HTML 을 쓴다.
+
 네이버 '자동 접속 확인'(CAPTCHA)
 ``--headless=new`` 로 숨긴 창에서는 네이버 쇼핑이 거의 항상 확인 창을 띄운다. 그래서 기본값은
 창 보이기(``headless=False``)이고, 창이 보이는 상태에서 확인 창이 감지되면 바로 실패하지 않고
@@ -102,6 +111,19 @@ CAPTCHA_MARKERS = ("자동 접속 확인", "보안 확인", "captcha")
 CAPTCHA_WAIT_SECONDS = 45.0
 CAPTCHA_POLL_SECONDS = 2.0
 
+#: 브라우저 응답을 기다리는 여유(초). 연결할 때 정한 값이 기본이다.
+RESPONSE_TIMEOUT = 60.0
+#: HTML 읽기(DOM.getDocument + DOM.getOuterHTML) 전용 여유(초).
+#: 쿠팡은 문서가 무거워 응답이 20~30초 넘게 늦을 때가 있어 넉넉히 잡는다.
+HTML_READ_TIMEOUT = 90.0
+#: 응답이 한 번 끊겨도(수신 시간 초과) 처음부터 다시 보내지 않고 **받기만** 한 번 더 한다.
+RECV_RETRIES = 1
+#: HTML 을 다시 읽기 전 잠깐 쉬는 시간(밀리초).
+HTML_RETRY_WAIT_MS = 1500
+#: Enter 뒤 결과 표시가 아직 없을 때 다시 읽어 보는 횟수와 간격(밀리초).
+RESULT_RECHECK_TRIES = 3
+RESULT_RECHECK_MS = 2500
+
 
 class RawCDPError(Exception):
     """순수 CDP 클라이언트로 페이지를 다루지 못했을 때. 한국어 메시지를 담는다."""
@@ -113,6 +135,14 @@ class CDPForbiddenMethod(RawCDPError):
 
 class CDPProtocolError(RawCDPError):
     """CDP 가 오류 응답을 돌려줬을 때."""
+
+
+class CDPTimeout(RawCDPError):
+    """브라우저가 제때 응답하지 않았을 때(소켓 수신 시간 초과).
+
+    페이지가 무거워 브라우저가 아직 HTML 을 만들고 있는 경우가 많다. 이 오류는
+    '실패'가 아니라 '아직'일 수 있으므로 부르는 쪽이 한 번 더 기다려 볼 수 있게 따로 둔다.
+    """
 
 
 # ---------------------------------------------------------------- RFC 6455 WebSocket
@@ -233,7 +263,8 @@ class _Reader:
             try:
                 chunk = self.sock.recv(self.chunk_size)
             except socket.timeout as exc:
-                raise RawCDPError("브라우저 응답을 기다리다 시간이 초과했습니다.") from exc
+                # 이미 받은 조각(self.buffer)은 그대로 둔다 — 다시 기다리면 이어서 읽을 수 있다.
+                raise CDPTimeout("브라우저 응답을 기다리다 시간이 초과했습니다.") from exc
             except OSError as exc:
                 raise RawCDPError(f"브라우저와의 연결이 끊어졌습니다: {exc}") from exc
             if not chunk:
@@ -291,7 +322,7 @@ def parse_http_response(response: bytes) -> tuple[int, dict]:
 class WebSocketClient:
     """RFC 6455 클라이언트(텍스트 메시지 전용). 크롬 DevTools 엔드포인트에 붙는다."""
 
-    def __init__(self, url: str, timeout: float = 60.0, sock=None):
+    def __init__(self, url: str, timeout: float = RESPONSE_TIMEOUT, sock=None):
         self.url = str(url)
         self.timeout = float(timeout)
         self.sock = sock
@@ -330,6 +361,18 @@ class WebSocketClient:
         if leftover:
             self._reader.buffer += leftover
         return self
+
+    def set_timeout(self, seconds: float) -> None:
+        """수신 여유(초)를 바꾼다 — 무거운 페이지를 읽을 때만 늘려 쓴다."""
+        try:
+            self.timeout = max(0.5, float(seconds))
+        except (TypeError, ValueError):
+            return
+        if self.sock is not None:
+            try:
+                self.sock.settimeout(self.timeout)
+            except Exception:
+                pass
 
     # -------------------------------------------------------------- 송수신
     def send_text(self, text: str) -> None:
@@ -397,7 +440,7 @@ class WebSocketClient:
 class CDPConnection:
     """CDP 메시지(id/method/params)를 주고받고, 응답 id 가 맞을 때까지 이벤트는 버린다."""
 
-    def __init__(self, ws_url: str | None = None, timeout: float = 60.0, client: WebSocketClient | None = None):
+    def __init__(self, ws_url: str | None = None, timeout: float = RESPONSE_TIMEOUT, client: WebSocketClient | None = None):
         self.ws_url = ws_url
         self.timeout = float(timeout)
         self.client = client or WebSocketClient(str(ws_url), timeout=self.timeout)
@@ -405,10 +448,26 @@ class CDPConnection:
         #: 실제로 보낸 메서드 이름(테스트·진단용 — 금지 메서드가 없음을 확인한다).
         self.sent_methods: list[str] = []
         self.events: list[dict] = []
+        #: 응답이 늦어 '받기'를 다시 한 횟수(진단·보고용).
+        self.timeout_recoveries = 0
 
     def connect(self) -> "CDPConnection":
         self.client.connect()
         return self
+
+    def set_timeout(self, seconds: float) -> None:
+        """이 연결의 **소켓 수신 대기**만 바꾼다(HTML 처럼 무거운 응답을 기다릴 때).
+
+        명령별 응답 여유(``self.timeout``)는 그대로 두어, 다음 명령이 지나치게 오래
+        매달리지 않게 한다.
+        """
+        try:
+            seconds = max(0.5, float(seconds))
+        except (TypeError, ValueError):
+            return
+        setter = getattr(self.client, "set_timeout", None)
+        if callable(setter):
+            setter(seconds)
 
     def send(self, method: str, params: dict | None = None, timeout: float | None = None) -> dict:
         if method in FORBIDDEN_METHODS:
@@ -420,15 +479,26 @@ class CDPConnection:
         self.sent_methods.append(method)
         self.client.send_text(json.dumps(message, ensure_ascii=False))
 
-        deadline = time.time() + float(timeout if timeout is not None else self.timeout)
+        budget = float(timeout if timeout is not None else self.timeout)
+        deadline = time.time() + budget
+        retries = 0
         while True:
-            remaining = deadline - time.time()
-            if remaining <= 0:
-                raise RawCDPError(f"브라우저 응답이 없습니다({method}).")
             try:
                 raw = self.client.recv_text()
+            except CDPTimeout as exc:
+                # 브라우저가 아직 답을 만들고 있을 수 있다. 메시지를 다시 보내지 않고
+                # (같은 동작을 두 번 하지 않도록) 한 번만 더 기다려 본다.
+                retries += 1
+                if retries > RECV_RETRIES:
+                    raise CDPTimeout(
+                        f"브라우저 응답을 기다리다 시간이 초과했습니다({method})."
+                    ) from exc
+                self.timeout_recoveries += 1
+                log.warning("%s 응답이 늦습니다 — %.0f초 더 기다려 봅니다.", method, budget)
+                deadline = time.time() + budget
+                continue
             except socket.timeout as exc:  # pragma: no cover - 소켓 타임아웃
-                raise RawCDPError(f"브라우저 응답이 없습니다({method}).") from exc
+                raise CDPTimeout(f"브라우저 응답이 없습니다({method}).") from exc
             try:
                 reply = json.loads(raw)
             except json.JSONDecodeError:
@@ -440,6 +510,8 @@ class CDPConnection:
                     self.events.append(reply)
                     if len(self.events) > 200:
                         del self.events[:100]
+                if time.time() >= deadline:
+                    raise CDPTimeout(f"브라우저 응답이 없습니다({method}).")
                 continue
             if "error" in reply:
                 error = reply.get("error") or {}
@@ -541,8 +613,8 @@ SITES: dict[str, SiteSpec] = {
         hosts=("coupang.com",),
         result_url_markers=("/np/search", "/vp/products", "/np/categories"),
     ),
-    #: 네이버 쇼핑 검색이 확인 창(CAPTCHA)·접근 제한으로 막힐 때 쓰는 대안 경로.
-    #: 모바일 쇼핑(msearch)이 데스크톱 쇼핑과 같은 상품 목록을 주므로 먼저 알아본다.
+    #: 통합검색이 확인 창(CAPTCHA)·접근 제한으로 막혔을 때만 쓰는 폴백 경로.
+    #: 모바일 쇼핑(msearch)이 데스크톱 쇼핑과 같은 상품 목록을 준다.
     "naver_mobile": SiteSpec(
         key="naver_mobile",
         home="https://msearch.shopping.naver.com",
@@ -552,7 +624,8 @@ SITES: dict[str, SiteSpec] = {
         hosts=("msearch.shopping.naver.com",),
         result_url_markers=("msearch.shopping.naver.com/search", "/search/all"),
     ),
-    #: 네이버 통합검색(search.naver.com)의 쇼핑 영역 — 쇼핑 검색이 막혀도 상품명·가격·판매처가 읽힌다.
+    #: 네이버 통합검색(search.naver.com)의 쇼핑 영역 — 2026-11-29부터 네이버 조회의 1순위다.
+    #: 쇼핑 검색 화면과 달리 '자동 접속 확인(CAPTCHA)'을 거의 띄우지 않아 기다림 없이 읽힌다.
     "naver_search": SiteSpec(
         key="naver_search",
         home="https://www.naver.com",
@@ -716,10 +789,21 @@ class RawCDPPage:
         )
 
     # ------------------------------------------------------------ 기본 동작
-    def _send(self, method: str, params: dict | None = None) -> dict:
+    def _send(self, method: str, params: dict | None = None, timeout: float | None = None) -> dict:
         if self.connection is None:
             raise RawCDPError("CDP 연결이 없습니다.")
+        if timeout is not None:
+            return self.connection.send(method, params, timeout=timeout)
         return self.connection.send(method, params)
+
+    def _set_response_timeout(self, seconds: float) -> None:
+        """이 페이지와의 응답 여유를 바꾼다(연결이 늦은 응답을 기다릴 수 있게)."""
+        setter = getattr(self.connection, "set_timeout", None)
+        if callable(setter):
+            try:
+                setter(float(seconds))
+            except Exception:
+                pass
 
     def navigate(self, url: str) -> dict:
         """페이지 이동. 첫 이동 전에만 Page.enable 을 켠다."""
@@ -767,9 +851,9 @@ class RawCDPPage:
             return False
         return True
 
-    def document_root(self, depth: int = 0) -> int:
+    def document_root(self, depth: int = 0, timeout: float | None = None) -> int:
         """문서 노드 id."""
-        result = self._send("DOM.getDocument", {"depth": int(depth), "pierce": False})
+        result = self._send("DOM.getDocument", {"depth": int(depth), "pierce": False}, timeout=timeout)
         root = result.get("root") or {}
         node_id = root.get("nodeId")
         if not node_id:
@@ -866,10 +950,45 @@ class RawCDPPage:
             {"type": "mouseWheel", "x": int(x), "y": int(y), "deltaX": 0, "deltaY": int(delta_y)},
         )
 
-    def outer_html(self) -> str:
-        """화면 전체 HTML(문서 노드를 depth=-1 로 받아 getOuterHTML)."""
-        root = self.document_root(depth=-1)
-        result = self._send("DOM.getOuterHTML", {"nodeId": root})
+    def outer_html(self, timeout: float | None = None, retries: int = RECV_RETRIES) -> str:
+        """화면 전체 HTML.
+
+        쿠팡처럼 무거운 페이지는 브라우저가 HTML 을 만들어 보내기까지 20~30초 넘게 조용하다.
+        그래서
+        ① 문서 트리는 루트만(``depth=0``) 받고 ``DOM.getOuterHTML`` 로 HTML 만 받는다 —
+           ``depth=-1`` 로 트리 전체를 받으면 응답이 수 MB 로 커져 '브라우저 응답을 기다리다
+           시간이 초과했습니다' 로 버려졌다.
+        ② 응답 여유를 ``HTML_READ_TIMEOUT``(기본 90초)까지 늘리고,
+        ③ 그래도 늦으면 잠깐 쉬었다가 한 번 더 읽는다(이미 그려진 HTML 이면 그대로 살린다).
+        """
+        try:
+            budget = float(timeout if timeout is not None else max(self.timeout, HTML_READ_TIMEOUT))
+        except (TypeError, ValueError):
+            budget = HTML_READ_TIMEOUT
+        tries = max(0, int(retries))
+        self._set_response_timeout(budget)
+        last_error: Exception | None = None
+        try:
+            for attempt in range(tries + 1):
+                try:
+                    return self._outer_html_once(budget)
+                except CDPForbiddenMethod:
+                    raise
+                except (CDPTimeout, CDPProtocolError) as exc:
+                    last_error = exc
+                    if attempt >= tries:
+                        break
+                    log.warning("페이지 HTML 을 읽지 못했습니다(%s) — 잠시 뒤 한 번 더 읽습니다.", exc)
+                    self._wait_ms(HTML_RETRY_WAIT_MS)
+        finally:
+            # 다음 명령은 원래 응답 여유로 돌려 놓는다(멈춘 브라우저에 오래 매달리지 않게).
+            self._set_response_timeout(self.timeout)
+        raise RawCDPError(f"페이지 HTML 을 읽지 못했습니다: {last_error}")
+
+    def _outer_html_once(self, timeout: float | None = None) -> str:
+        """가벼운 문서 읽기 한 번 — 루트(depth=0) + DOM.getOuterHTML."""
+        node_id = self.document_root(depth=0, timeout=timeout)
+        result = self._send("DOM.getOuterHTML", {"nodeId": int(node_id)}, timeout=timeout)
         return str(result.get("outerHTML") or "")
 
     # ------------------------------------------------------------ 사람처럼 검색
@@ -906,8 +1025,15 @@ class RawCDPPage:
         self.navigate(spec.home)
         self._wait_ms(settle_ms)
         # 홈에서 바로 확인 창이 뜨기도 한다 — 창이 보이면 사람이 풀 때까지 기다린다(아직 입력 전).
-        if spec.key.startswith("naver") and not self.headless and self._needs_captcha_wait(self.outer_html(), spec):
-            self._wait_for_captcha_pass(spec)
+        # 홈 화면을 읽지 못해도(무거운 페이지·늦은 응답) 검색 자체는 계속한다.
+        if spec.key.startswith("naver") and not self.headless:
+            home_html = ""
+            try:
+                home_html = self.outer_html()
+            except RawCDPError as exc:
+                log.warning("홈 화면을 읽지 못했습니다(%s) — 검색을 계속합니다.", exc)
+            if home_html and self._needs_captcha_wait(home_html, spec):
+                self._wait_for_captcha_pass(spec)
 
         node_id = self.type_into_candidate(spec.selectors, word)
         if node_id:
@@ -923,19 +1049,22 @@ class RawCDPPage:
             self.scroll()
             self._wait_ms(scroll_wait_ms)
 
-        html = self.outer_html()
+        html = self._read_html()
         if self._needs_captcha_wait(html, spec):
             # 확인 창이 떠 있으면 다시 이동하지 않고(풀던 창을 잃지 않게) 통과를 기다린다.
             html = self._wait_for_captcha_pass(spec)
             return html
+        if settle_ms:
+            # 쿠팡처럼 결과가 늦게 그려지는 페이지: 결과 표시가 아직 없으면 잠깐 기다렸다 다시 읽는다.
+            html = self._settle_results(html, spec)
         if node_id and not self.on_search_results_url(spec):
             # Enter 를 눌렀는데 주소가 검색 결과로 넘어가지 않았다(홈에 머물렀거나 다른 곳으로 튐).
             # 검색창이 먹히지 않은 것이므로 검색 주소로 직접 들어가 결과를 읽는다.
             log.info("검색 결과 주소로 넘어가지 않았습니다(지금 주소: %s) — 검색 주소로 직접 이동합니다.", self.last_url)
-            html = self._goto_search_url(direct_url, spec, settle_ms, scroll, scroll_wait_ms)
+            html = self._goto_search_url(direct_url, spec, settle_ms, scroll, scroll_wait_ms, fallback=html)
         elif node_id and not self._looks_like_results(html, spec):
             # 주소는 결과인데 결과 표시가 없을 때(개편된 화면 구조·자동완성 팝업 등) 한 번만 주소로 직접 확인한다.
-            html = self._goto_search_url(direct_url, spec, settle_ms, scroll, scroll_wait_ms)
+            html = self._goto_search_url(direct_url, spec, settle_ms, scroll, scroll_wait_ms, fallback=html)
         return html
 
     def _goto_search_url(
@@ -945,15 +1074,20 @@ class RawCDPPage:
         settle_ms: int = HOME_SETTLE_MS,
         scroll: bool = True,
         scroll_wait_ms: int = SCROLL_WAIT_MS,
+        fallback: str = "",
     ) -> str:
-        """검색 주소로 직접 이동해 HTML 을 읽는다(Enter 로 결과가 열리지 않았을 때의 폴백)."""
+        """검색 주소로 직접 이동해 HTML 을 읽는다(Enter 로 결과가 열리지 않았을 때의 폴백).
+
+        이동한 뒤 HTML 을 다시 읽다 시간 초과가 나도, ``fallback`` 으로 준 이미 읽은 HTML 이 있으면
+        그것으로 계속한다(무거운 페이지에서 한 번 늦었다고 결과를 통째로 버리지 않는다).
+        """
         self.used_search_url_fallback = True
         self.navigate(url)
         self._wait_ms(settle_ms)
         if scroll:
             self.scroll()
             self._wait_ms(scroll_wait_ms)
-        html = self.outer_html()
+        html = self._read_html(fallback)
         if spec is not None:
             landed = self.current_url()
             if landed and spec.result_url_markers and not any(
@@ -979,15 +1113,17 @@ class RawCDPPage:
         spec = SITES.get(site_for_url(url) or "")
         if not self.headless and spec is not None and spec.key.startswith("naver"):
             # 확인 창이 떠 있으면 스크롤로 건드리지 않고 사람이 풀 때까지 기다린다.
-            html = self.outer_html()
+            html = self._read_html()
             if self._needs_captcha_wait(html, spec):
                 return self._wait_for_captcha_pass(spec)
         if scroll:
             self.scroll()
             self._wait_ms(scroll_wait_ms)
-        html = self.outer_html()
+        html = self._read_html()
         if self._needs_captcha_wait(html, spec):
             html = self._wait_for_captcha_pass(spec)
+        elif settle_ms:
+            html = self._settle_results(html, spec)
         return html
 
     # ------------------------------------------------------------ CAPTCHA 통과 대기
@@ -1060,6 +1196,42 @@ class RawCDPPage:
     def _looks_like_results(html: str, spec: SiteSpec) -> bool:
         text = html or ""
         return any(marker in text for marker in spec.result_markers)
+
+    def _read_html(self, fallback: str = "") -> str:
+        """HTML 을 읽되, 이미 읽어 둔 HTML 이 있으면 시간 초과로 버리지 않는다."""
+        try:
+            return self.outer_html()
+        except RawCDPError as exc:
+            if fallback:
+                log.warning("페이지 HTML 을 새로 읽지 못했습니다(%s) — 이미 읽은 HTML 로 계속합니다.", exc)
+                return fallback
+            raise
+
+    def _settle_results(
+        self,
+        html: str,
+        spec: SiteSpec | None,
+        tries: int = RESULT_RECHECK_TRIES,
+        wait_ms: int = RESULT_RECHECK_MS,
+    ) -> str:
+        """결과 표시가 아직 없으면 잠깐 기다렸다 몇 번 더 읽는다(느리게 그려지는 페이지 대비).
+
+        쿠팡은 상품 목록이 이미지·추적 스크립트 뒤에 그려져서, Enter 직후에 읽으면 결과가
+        비어 있다. 그 화면을 '결과 없음'으로 단정해 같은 주소로 다시 이동하지 않도록,
+        먼저 몇 초 기다렸다 다시 읽어 본다. 다시 읽다 시간 초과가 나도 마지막 HTML 을 돌려준다.
+        """
+        if spec is None or int(tries) <= 0 or self._looks_like_results(html, spec):
+            return html
+        for _ in range(int(tries)):
+            self._wait_ms(wait_ms)
+            try:
+                html = self.outer_html()
+            except RawCDPError as exc:
+                log.warning("결과를 다시 읽지 못했습니다(%s) — 마지막으로 읽은 HTML 로 계속합니다.", exc)
+                break
+            if self._looks_like_results(html, spec):
+                break
+        return html
 
     def _wait_ms(self, ms: int) -> None:
         seconds = max(0.0, float(ms) / 1000.0)

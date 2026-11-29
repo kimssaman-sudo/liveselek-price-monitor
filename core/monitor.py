@@ -42,7 +42,8 @@ class RunContext:
 
             cfg = self.settings.get("browser", {})
             fetcher = browser_module.PageFetcher(
-                # 기본은 '창 보이기'(False) — 숨긴 창(--headless=new)은 네이버 쇼핑이 거의 항상 CAPTCHA 로 막는다.
+                # 기본은 '창 보이기'(False) — 숨긴 창(--headless=new)은 네이버가 CAPTCHA 로 막을 때가 있다
+                # (조회는 통합검색을 써서 확인 창이 거의 없지만, 막히면 창에서 직접 풀 수 있게 둔다).
                 headless=bool(cfg.get("headless", False)),
                 timeout_ms=int(float(cfg.get("timeout_seconds", 45)) * 1000),
                 real_chrome=bool(cfg.get("real_chrome", True)),
@@ -118,11 +119,8 @@ def _collect_naver(product: dict, settings: dict, ctx: RunContext) -> tuple[list
     try:
         ctx.delay()
         fetcher = ctx.browser()
-        notes: list[str] = []
-        items = naver_shopping.search(keyword, fetcher, limit=30, notes=notes)
+        items = naver_shopping.search(keyword, fetcher, limit=30)
         message = f"공식 API 대신 페이지에서 읽었습니다. ({api_error})" if api_error else ""
-        if notes:
-            message = f"{message} {' '.join(notes)}".strip()
         captcha_note = str(getattr(fetcher, "captcha_note", "") or "")
         if captcha_note:
             message = f"{message} {captcha_note}".strip()

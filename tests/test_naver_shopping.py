@@ -529,63 +529,62 @@ def test_parse_mobile_login_redirect_is_blocked(fixture_html):
     assert "로그인 창 열기" in str(caught.value)
 
 
-# ---------------------------------------------------------------- 자동 폴백
-def test_search_returns_shopping_result_without_going_further(fixture_html):
-    fetcher = FakeFetcher(shopping=fixture_html("naver_next_data.html"))
-    notes = []
+# ---------------------------------------------------------------- 1순위: 통합검색
+def test_search_reads_nexearch_first_without_touching_shopping(fixture_html):
+    """1순위는 통합검색 — 쇼핑 검색 화면(CAPTCHA 45초 대기)은 아예 열지 않는다."""
+    fetcher = FakeFetcher(shopping=None, nexearch=fixture_html("naver_nexearch.html"))
 
-    items = naver_shopping.search("무선 청소기", fetcher, notes=notes)
-
-    assert len(items) == 3
-    assert fetcher.search_calls == ["naver"]
-    assert fetcher.direct_urls == []
-    assert notes == []
-
-
-def test_search_falls_back_to_nexearch_when_shopping_is_blocked(fixture_html):
-    fetcher = FakeFetcher(shopping=CAPTCHA_PAGE, nexearch=fixture_html("naver_nexearch.html"))
-    notes = []
-
-    items = naver_shopping.search("카이스 시티트럭", fetcher, notes=notes)
+    items = naver_shopping.search("카이스 시티트럭", fetcher)
 
     assert [item["price"] for item in items] == [19800, 19800, 24740, 31960]
-    assert fetcher.search_calls == ["naver", "naver_search"]
-    assert notes == [naver_shopping.ROUTE_NOTE_NEXEARCH]
-    assert "통합검색" in notes[0]
+    assert fetcher.search_calls == ["naver_search"]
+    assert fetcher.direct_urls == []
 
 
-def test_search_falls_back_when_shopping_page_structure_unknown(fixture_html):
-    """CAPTCHA 가 아니라 '읽지 못한 화면'이어도 다음 경로로 넘어간다."""
-    fetcher = FakeFetcher(shopping="<html><body><p>그냥 빈 페이지</p></body></html>",
-                          nexearch=fixture_html("naver_nexearch.html"))
+def test_search_does_not_add_a_route_note(fixture_html):
+    """'쇼핑이 막혀 통합검색에서 읽었습니다' 같은 경로 안내는 이제 남기지 않는다."""
+    fetcher = FakeFetcher(nexearch=fixture_html("naver_nexearch.html"))
 
     items = naver_shopping.search("카이스 시티트럭", fetcher)
 
     assert items
-    assert fetcher.search_calls == ["naver", "naver_search"]
+    assert not hasattr(naver_shopping, "ROUTE_NOTE_NEXEARCH")
+    assert not hasattr(naver_shopping, "ROUTE_NOTE_MOBILE")
+    with pytest.raises(TypeError):
+        naver_shopping.search("카이스 시티트럭", fetcher, notes=[])
 
 
-def test_search_falls_back_to_mobile_when_nexearch_also_blocked(fixture_html):
+def test_search_falls_back_to_mobile_when_nexearch_is_blocked(fixture_html):
     fetcher = FakeFetcher(
-        shopping=naver_shopping.NaverShoppingBlocked("네이버 쇼핑이 자동 접속 확인(CAPTCHA)을 요구했습니다."),
         nexearch=CAPTCHA_PAGE,
         mobile=fixture_html("naver_mobile_next_data.html"),
     )
-    notes = []
 
-    items = naver_shopping.search("카이스 시티트럭", fetcher, notes=notes)
+    items = naver_shopping.search("카이스 시티트럭", fetcher)
 
     assert [item["price"] for item in items] == [19800, 24740]
-    assert fetcher.search_calls == ["naver", "naver_search"]
-    assert notes == [naver_shopping.ROUTE_NOTE_MOBILE]
+    assert fetcher.search_calls == ["naver_search"]
     assert len(fetcher.direct_urls) == 1
     assert "sort=price_asc" in fetcher.direct_urls[0]
 
 
-def test_search_reports_every_route_when_all_are_blocked(fixture_html):
+def test_search_falls_back_when_nexearch_structure_is_unknown(fixture_html):
+    """CAPTCHA 가 아니라 '읽지 못한 화면'이어도 모바일 쇼핑으로 한 번 더 시도한다."""
+    fetcher = FakeFetcher(
+        nexearch="<html><body><p>그냥 빈 페이지</p></body></html>",
+        mobile=fixture_html("naver_mobile_next_data.html"),
+    )
+
+    items = naver_shopping.search("카이스 시티트럭", fetcher)
+
+    assert items
+    assert fetcher.search_calls == ["naver_search"]
+    assert len(fetcher.direct_urls) == 1
+
+
+def test_search_reports_every_route_when_both_are_blocked(fixture_html):
     empty_results = "<html><head><title>없는상품 : 네이버 검색</title></head><body><p>결과가 없습니다</p></body></html>"
     fetcher = FakeFetcher(
-        shopping=CAPTCHA_PAGE,
         nexearch=empty_results,
         mobile=fixture_html("naver_login_redirect.html"),
     )
@@ -594,17 +593,15 @@ def test_search_reports_every_route_when_all_are_blocked(fixture_html):
         naver_shopping.search("카이스 시티트럭", fetcher)
 
     message = str(caught.value)
-    assert "네이버 쇼핑" in message
     assert "통합검색" in message
     assert "모바일 쇼핑" in message
-    assert "자동 접속 확인" in message
     assert "로그인 창 열기" in message
 
 
-def test_search_does_not_repeat_one_reason_three_times():
-    """브라우저 자체를 못 열었을 때처럼 세 경로가 같은 이유로 막히면 그 이유는 한 번만 적는다."""
+def test_search_does_not_repeat_one_reason_twice():
+    """브라우저 자체를 못 열었을 때처럼 두 경로가 같은 이유로 막히면 그 이유는 한 번만 적는다."""
     locked = "이미 같은 프로필로 열린 크롬 창이 있습니다. 창을 닫은 뒤 다시 시도해 주세요."
-    fetcher = FakeFetcher(shopping=RuntimeError(locked), nexearch=RuntimeError(locked), mobile=RuntimeError(locked))
+    fetcher = FakeFetcher(nexearch=RuntimeError(locked), mobile=RuntimeError(locked))
 
     with pytest.raises(naver_shopping.NaverShoppingBlocked) as caught:
         naver_shopping.search("카이스 시티트럭", fetcher)
@@ -613,8 +610,8 @@ def test_search_does_not_repeat_one_reason_three_times():
     assert message.count(locked) == 1
 
 
-def test_search_uses_url_only_fetcher_for_alternate_routes(fixture_html):
-    """search_html 이 없는 단순 수집기에서도 대안 경로로 넘어간다."""
+def test_search_uses_url_only_fetcher_for_fallback(fixture_html):
+    """search_html 이 없는 단순 수집기에서도 통합검색으로 읽고, 막히면 모바일 쇼핑으로 넘어간다."""
     nexearch = fixture_html("naver_nexearch.html")
 
     class UrlFetcher:
@@ -623,7 +620,7 @@ def test_search_uses_url_only_fetcher_for_alternate_routes(fixture_html):
 
         def html(self, url, **kwargs):
             self.urls.append(url)
-            if "search.shopping.naver.com" in url:
+            if "msearch.shopping.naver.com" in url:
                 return CAPTCHA_PAGE
             return nexearch
 
@@ -631,5 +628,28 @@ def test_search_uses_url_only_fetcher_for_alternate_routes(fixture_html):
     items = naver_shopping.search("카이스 시티트럭", fetcher)
 
     assert items
+    assert len(fetcher.urls) == 1
+    assert "search.naver.com/search.naver" in fetcher.urls[0]
+
+
+def test_search_uses_url_only_fetcher_when_nexearch_is_blocked(fixture_html):
+    """통합검색이 막혔을 때만 모바일 쇼핑 주소를 한 번 더 읽는다."""
+    mobile = fixture_html("naver_mobile_next_data.html")
+
+    class UrlFetcher:
+        def __init__(self):
+            self.urls = []
+
+        def html(self, url, **kwargs):
+            self.urls.append(url)
+            if "msearch.shopping.naver.com" in url:
+                return mobile
+            return CAPTCHA_PAGE
+
+    fetcher = UrlFetcher()
+    items = naver_shopping.search("카이스 시티트럭", fetcher)
+
+    assert items
     assert len(fetcher.urls) == 2
-    assert "search.naver.com/search.naver" in fetcher.urls[1]
+    assert "search.naver.com/search.naver" in fetcher.urls[0]
+    assert "msearch.shopping.naver.com" in fetcher.urls[1]

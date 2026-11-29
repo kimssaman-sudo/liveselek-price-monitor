@@ -1,16 +1,16 @@
-"""네이버 쇼핑 검색 페이지에서 상품·가격·판매처를 읽어 오는 모듈.
+"""네이버 검색 결과에서 상품·가격·판매처를 읽어 오는 모듈.
 
 네이버 공식 쇼핑 검색 API 가 2026-07-31 종료되어, 키 없이도 돌아가도록
 검색 결과 페이지에 들어 있는 데이터(JSON)를 먼저 읽고, 안 되면 화면(HTML) 구조를 읽는다.
 
-읽는 경로(막히면 다음 경로로 자동 재시도)
-1. 쇼핑 검색  https://search.shopping.naver.com/search/all?query=검색어&sort=asc
-2. 통합검색   https://search.naver.com/search.naver?where=nexearch&query=검색어  (검색 결과의 쇼핑 영역)
-3. 모바일 쇼핑 https://msearch.shopping.naver.com/search/all?query=검색어&sort=price_asc
+읽는 경로(2026-11-29부터 **통합검색이 1순위**)
+1. 통합검색   https://search.naver.com/search.naver?where=nexearch&query=검색어  (검색 결과의 쇼핑 영역)
+2. 모바일 쇼핑 https://msearch.shopping.naver.com/search/all?query=검색어&sort=price_asc
 
-1번이 '자동 접속 확인(CAPTCHA)'·로그인 요구·접근 제한으로 막히면 2번 → 3번 순서로 다시 시도한다.
-2번 통합검색은 상품 카드 8개 정도를 주지만 상품명·가격·판매처·링크·배송비가 모두 들어 있어
-최저가 확인에는 충분하다.
+예전에는 1순위가 쇼핑 검색(``search.shopping.naver.com``)이었지만, 그 화면은 접속할 때마다
+'자동 접속 확인(CAPTCHA)' 창을 띄워 45초씩 사람이 풀어야 했다. 통합검색은 같은 정보
+(상품명·가격·판매처·링크·배송비)를 주면서 확인 창을 거의 띄우지 않아 1순위를 바꿨다.
+통합검색이 막히거나(접근 제한·로그인·확인 창) 상품을 못 읽었을 때만 모바일 쇼핑에서 한 번 더 읽는다.
 
 상품 링크로는 네이버 경유 주소(``cr3.shopping.naver.com/v2/bridge/…``)를 쓰지 않는다.
 네이버 검색을 거치지 않고 메일·새 탭에서 열면 '요청하신 주소가 올바른 요청이 아닙니다' 화면이
@@ -33,14 +33,13 @@ from . import shipping
 log = logging.getLogger(__name__)
 
 BASE_URL = "https://search.shopping.naver.com"
+#: 쇼핑 검색 주소 — 이제 **조회에는 쓰지 않는다**(매번 CAPTCHA 45초 대기).
+#: 카탈로그 주소·화면 구조 해석처럼 예전 화면을 다루는 데만 남겨 둔다.
 SEARCH_URL = BASE_URL + "/search/all?query={query}&sort=asc"
-#: 대안 2 — 네이버 통합검색(검색 결과 안의 쇼핑 영역).
+#: 1순위 — 네이버 통합검색(검색 결과 안의 쇼핑 영역).
 NEXEARCH_URL = "https://search.naver.com/search.naver?where=nexearch&query={query}"
-#: 대안 3 — 모바일 쇼핑.
+#: 2순위(폴백) — 모바일 쇼핑(통합검색이 막혔을 때만).
 MOBILE_SEARCH_URL = "https://msearch.shopping.naver.com/search/all?query={query}&sort=price_asc"
-#: 각 경로를 읽었을 때 점검 기록에 남길 한 줄.
-ROUTE_NOTE_NEXEARCH = "네이버 쇼핑이 막혀 통합검색(검색 결과의 쇼핑 영역)에서 읽었습니다."
-ROUTE_NOTE_MOBILE = "네이버 쇼핑·통합검색이 막혀 모바일 쇼핑에서 읽었습니다."
 #: 네이버가 상품 카드에 붙이는 경유(추적) 주소의 표시. 메일·새 탭처럼 네이버 검색을 거치지
 #: 않고 열면 '요청하신 주소가 올바른 요청이 아닙니다' 화면이 나오므로 상품 링크로 쓰지 않는다.
 BRIDGE_URL_MARKERS = ("cr3.shopping.naver.com", "/bridge/", "searchgate")
@@ -882,7 +881,7 @@ def _fetch_direct(fetcher, url: str) -> str:
 
 
 def _failure_message(failures: list[tuple[str, str]]) -> str:
-    head = "네이버 쇼핑·통합검색·모바일 쇼핑 어느 경로에서도 상품을 읽지 못했습니다. "
+    head = "네이버 통합검색·모바일 쇼핑 어느 경로에서도 상품을 읽지 못했습니다. "
     messages = []
     for _name, message in failures:
         if message not in messages:
@@ -892,38 +891,37 @@ def _failure_message(failures: list[tuple[str, str]]) -> str:
     return head + " / ".join(f"{name}: {message}" for name, message in failures)
 
 
-def search(keyword: str, fetcher, limit: int = 30, notes: list | None = None) -> list[dict]:
+def search(keyword: str, fetcher, limit: int = 30) -> list[dict]:
     """검색어로 네이버 상품을 받아 파싱한다.
 
     fetcher 는 browser.PageFetcher 처럼 .search_html(site, keyword, ...) 또는 .html(url) 을 가진 객체.
     search_html 이 있으면 검색창에 직접 입력해 검색하고(사람과 같은 동작), 없으면 검색 주소로 바로 들어간다.
 
-    쇼핑 검색이 막히면(CAPTCHA·로그인 요구·접근 제한·화면 구조 변경) 포기하지 않고
-    통합검색 → 모바일 쇼핑 순서로 자동 재시도한다. 어느 경로로 읽었는지는
-    ``notes`` 목록에 한 줄씩 덧붙인다(점검 기록용).
+    **통합검색(search.naver.com)이 1순위**다. 통합검색은 상품 카드 8개 정도만 주지만
+    상품명·가격·판매처·링크·배송비가 모두 들어 있어 최저가 확인에 충분하고, 네이버 쇼핑 검색 화면과 달리
+    '자동 접속 확인(CAPTCHA)' 창을 거의 띄우지 않는다(기다림 없이 바로 결과를 읽는다).
+    통합검색이 막히거나(확인 창·로그인·접근 제한) 상품을 못 읽었을 때만 모바일 쇼핑에서 한 번 더 읽는다.
+    어느 경로로 읽었는지는 더 이상 결과 메시지에 남기지 않는다(불필요한 안내 문구 제거).
     """
     word = str(keyword or "").strip()
     if not word:
         return []
 
     routes = (
-        ("네이버 쇼핑", lambda: _fetch_search(fetcher, "naver", word, search_url(word)), parse_search_html, ""),
         (
             "네이버 통합검색",
             lambda: _fetch_search(fetcher, "naver_search", word, nexearch_url(word)),
             parse_nexearch_html,
-            ROUTE_NOTE_NEXEARCH,
         ),
         (
             "네이버 모바일 쇼핑",
             lambda: _fetch_direct(fetcher, mobile_search_url(word)),
             parse_mobile_html,
-            ROUTE_NOTE_MOBILE,
         ),
     )
 
     failures: list[tuple[str, str]] = []
-    for name, fetch, parse, note in routes:
+    for name, fetch, parse in routes:
         try:
             items = parse(fetch(), limit=limit)
         except Exception as exc:  # 막힘·구조 변경·브라우저 오류 모두 다음 경로로 넘어간다
@@ -934,8 +932,6 @@ def search(keyword: str, fetcher, limit: int = 30, notes: list | None = None) ->
         if not items:
             failures.append((name, "상품이 없습니다."))
             continue
-        if note and notes is not None:
-            notes.append(note)
         return items
 
     raise NaverShoppingBlocked(_failure_message(failures))
