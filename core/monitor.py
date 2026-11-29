@@ -118,8 +118,11 @@ def _collect_naver(product: dict, settings: dict, ctx: RunContext) -> tuple[list
     try:
         ctx.delay()
         fetcher = ctx.browser()
-        items = naver_shopping.search(keyword, fetcher, limit=30)
+        notes: list[str] = []
+        items = naver_shopping.search(keyword, fetcher, limit=30, notes=notes)
         message = f"공식 API 대신 페이지에서 읽었습니다. ({api_error})" if api_error else ""
+        if notes:
+            message = f"{message} {' '.join(notes)}".strip()
         captcha_note = str(getattr(fetcher, "captcha_note", "") or "")
         if captcha_note:
             message = f"{message} {captcha_note}".strip()

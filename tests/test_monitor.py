@@ -433,7 +433,7 @@ def test_collect_naver_falls_back_to_page(monkeypatch, armed_settings):
     monkeypatch.setattr(monitor.naver_api, "search", boom)
     monkeypatch.setattr(
         monitor.naver_shopping, "search",
-        lambda keyword, fetcher, limit=30: [{"source": "naver", "mall": "11번가", "title": "청소기", "price": 30000, "link": ""}],
+        lambda keyword, fetcher, limit=30, notes=None: [{"source": "naver", "mall": "11번가", "title": "청소기", "price": 30000, "link": ""}],
     )
     settings = storage.load_settings()
     settings["naver"].update({"mode": "auto", "client_id": "id", "client_secret": "sec"})
@@ -513,7 +513,7 @@ def test_naver_check_message_mentions_captcha_pass(monkeypatch):
 
     fetcher = FakeFetcher()
 
-    def fake_search(keyword, f, limit=30):
+    def fake_search(keyword, f, limit=30, notes=None):
         f.captcha_note = "네이버 '자동 접속 확인'을 창에서 직접 통과한 뒤 결과를 읽었습니다."
         return naver_items()
 
@@ -526,3 +526,26 @@ def test_naver_check_message_mentions_captcha_pass(monkeypatch):
 
     assert len(items) == len(naver_items())
     assert "자동 접속 확인" in info["message"]
+
+
+def test_naver_check_message_mentions_alternate_route(monkeypatch):
+    """쇼핑이 막혀 통합검색으로 읽었으면 점검 기록에도 그 사실이 남는다."""
+
+    class FakeFetcher:
+        captcha_note = ""
+
+    def fake_search(keyword, f, limit=30, notes=None):
+        if notes is not None:
+            notes.append(monitor.naver_shopping.ROUTE_NOTE_NEXEARCH)
+        return naver_items()
+
+    monkeypatch.setattr(monitor.naver_shopping, "search", fake_search)
+    settings = storage.load_settings()
+    settings["naver"]["mode"] = "page"
+    ctx = monitor.RunContext(settings, fetcher=FakeFetcher())
+
+    items, info = monitor._collect_naver(make_product(), settings, ctx)
+
+    assert len(items) == len(naver_items())
+    assert "통합검색" in info["message"]
+    assert info["status"] == "ok"

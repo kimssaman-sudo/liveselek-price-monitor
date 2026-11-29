@@ -541,6 +541,27 @@ SITES: dict[str, SiteSpec] = {
         hosts=("coupang.com",),
         result_url_markers=("/np/search", "/vp/products", "/np/categories"),
     ),
+    #: 네이버 쇼핑 검색이 확인 창(CAPTCHA)·접근 제한으로 막힐 때 쓰는 대안 경로.
+    #: 모바일 쇼핑(msearch)이 데스크톱 쇼핑과 같은 상품 목록을 주므로 먼저 알아본다.
+    "naver_mobile": SiteSpec(
+        key="naver_mobile",
+        home="https://msearch.shopping.naver.com",
+        search="https://msearch.shopping.naver.com/search/all?query={q}&sort=price_asc",
+        selectors=('input[type="search"]', 'input[placeholder*="검색"]', 'input[name="query"]'),
+        result_markers=('"productName"', '"productTitle"', "/catalog/", "nv_mid="),
+        hosts=("msearch.shopping.naver.com",),
+        result_url_markers=("msearch.shopping.naver.com/search", "/search/all"),
+    ),
+    #: 네이버 통합검색(search.naver.com)의 쇼핑 영역 — 쇼핑 검색이 막혀도 상품명·가격·판매처가 읽힌다.
+    "naver_search": SiteSpec(
+        key="naver_search",
+        home="https://www.naver.com",
+        search="https://search.naver.com/search.naver?where=nexearch&query={q}",
+        selectors=('input#query', 'input[name="query"]', 'input[title*="검색어"]', 'input[class*="search_input"]'),
+        result_markers=('"productName"', "nv_mid=", "searchGate"),
+        hosts=("search.naver.com",),
+        result_url_markers=("search.naver.com/search", "where=nexearch"),
+    ),
     "naver": SiteSpec(
         key="naver",
         home="https://shopping.naver.com",
@@ -552,6 +573,9 @@ SITES: dict[str, SiteSpec] = {
     ),
 }
 
+#: 네이버 안에서도 검색 경로를 골라 부를 수 있는 이름들(통합검색·모바일 쇼핑).
+NAVER_ALTERNATE_SITES = ("naver_search", "naver_mobile")
+
 #: 쿠팡·네이버 쇼핑 말고도 점검 설정에 쓰일 수 있는 별칭.
 SITE_ALIASES = {
     "coupang": "coupang",
@@ -560,6 +584,15 @@ SITE_ALIASES = {
     "naver_shopping": "naver",
     "naver-shopping": "naver",
     "naver_shopping_search": "naver",
+    "naver_search": "naver_search",
+    "naver_nexearch": "naver_search",
+    "nexearch": "naver_search",
+    "통합검색": "naver_search",
+    "네이버통합검색": "naver_search",
+    "naver_mobile": "naver_mobile",
+    "naver_mobile_shopping": "naver_mobile",
+    "msearch": "naver_mobile",
+    "모바일쇼핑": "naver_mobile",
     "네이버": "naver",
     "네이버쇼핑": "naver",
     "네이버 쇼핑": "naver",
@@ -728,7 +761,7 @@ class RawCDPPage:
         lowered = url.lower()
         if lowered.startswith("about:"):
             return False
-        if spec.key == "naver" and ("nid.naver.com" in lowered or "/login" in lowered):
+        if spec.key.startswith("naver") and ("nid.naver.com" in lowered or "/login" in lowered):
             return False
         if spec.result_url_markers and not any(marker in lowered for marker in spec.result_url_markers):
             return False
@@ -873,7 +906,7 @@ class RawCDPPage:
         self.navigate(spec.home)
         self._wait_ms(settle_ms)
         # 홈에서 바로 확인 창이 뜨기도 한다 — 창이 보이면 사람이 풀 때까지 기다린다(아직 입력 전).
-        if spec.key == "naver" and not self.headless and self._needs_captcha_wait(self.outer_html(), spec):
+        if spec.key.startswith("naver") and not self.headless and self._needs_captcha_wait(self.outer_html(), spec):
             self._wait_for_captcha_pass(spec)
 
         node_id = self.type_into_candidate(spec.selectors, word)
@@ -944,7 +977,7 @@ class RawCDPPage:
         self.navigate(url)
         self._wait_ms(settle_ms)
         spec = SITES.get(site_for_url(url) or "")
-        if not self.headless and spec is not None and spec.key == "naver":
+        if not self.headless and spec is not None and spec.key.startswith("naver"):
             # 확인 창이 떠 있으면 스크롤로 건드리지 않고 사람이 풀 때까지 기다린다.
             html = self.outer_html()
             if self._needs_captcha_wait(html, spec):
@@ -968,7 +1001,7 @@ class RawCDPPage:
         if self.headless:
             return False
         if spec is not None:
-            if spec.key != "naver":
+            if not spec.key.startswith("naver"):
                 return False
             if self._looks_like_results(html, spec):
                 return False

@@ -43,6 +43,7 @@ DEFAULT_SETTLE_MS = 2500
 #: 사이트 홈 주소 — 검색 페이지로 바로 들어가지 않고 한 번 거쳐 쿠키를 받는다(차단 완화).
 WARMUP_URLS = (
     ("search.shopping.naver.com", "https://www.naver.com"),
+    ("search.naver.com", "https://www.naver.com"),
     ("coupang.com", "https://www.coupang.com"),
 )
 
@@ -702,11 +703,15 @@ class PageFetcher:
         wait_selector: str | None = None,
         settle_ms: int = DEFAULT_SETTLE_MS,
         scroll: bool = True,
+        direct: bool = False,
     ) -> str:
         """검색어를 **검색창에 직접 입력해 Enter** 로 검색한 뒤의 HTML 을 돌려준다.
 
         실제 크롬을 순수 CDP 로 붙였으면 홈 → 검색창 입력 → Enter → 스크롤 순서로,
         사람이 하는 것과 같은 동작을 한다. Playwright 폴백일 때만 검색 주소로 바로 들어간다.
+
+        ``direct=True`` 면 검색창을 거치지 않고 **검색 주소로 바로** 들어간다. 모바일 쇼핑처럼
+        검색창을 입력하면 로그인 화면으로 튀는 사이트에 쓴다.
         """
         self.start()
         word = str(keyword or "").strip()
@@ -714,7 +719,7 @@ class PageFetcher:
             raise BrowserError("검색어가 비어 있습니다.")
         key = raw_cdp.normalize_site(site)
 
-        if self._raw is not None and key:
+        if self._raw is not None and key and not direct:
             home_wait = max(int(settle_ms or 0), raw_cdp.HOME_SETTLE_MS)
             try:
                 content = self._raw.page.search(
@@ -735,7 +740,11 @@ class PageFetcher:
         url = fallback_url or (raw_cdp.SITES[key].search_url(word) if key else "")
         if not url:
             raise BrowserError(f"검색 주소를 알 수 없습니다: {site}")
-        return self.html(url, wait_selector=wait_selector, settle_ms=settle_ms, scroll=scroll)
+        return self.html(url, wait_selector=wait_selector, settle_ms=settle_ms, scroll=scroll, direct=direct)
+
+    def fetch_direct(self, url: str, settle_ms: int = DEFAULT_SETTLE_MS, scroll: bool = True) -> str:
+        """검색창을 거치지 않고 주소로 바로 들어가 HTML 을 읽는다(대안 검색 경로용)."""
+        return self.html(url, settle_ms=settle_ms, scroll=scroll, direct=True)
 
     def html(
         self,
@@ -743,6 +752,7 @@ class PageFetcher:
         wait_selector: str | None = None,
         settle_ms: int = DEFAULT_SETTLE_MS,
         scroll: bool = True,
+        direct: bool = False,
     ) -> str:
         """페이지 HTML 을 돌려준다. 차단·시간 초과는 BrowserError 로 알린다.
 
@@ -753,7 +763,7 @@ class PageFetcher:
         self.start()
 
         if self._raw is not None:
-            return self._html_raw(url, wait_selector=wait_selector, settle_ms=settle_ms, scroll=scroll)
+            return self._html_raw(url, wait_selector=wait_selector, settle_ms=settle_ms, scroll=scroll, direct=direct)
 
         home = self._take_warmup(url)
         if home:
@@ -813,13 +823,17 @@ class PageFetcher:
         wait_selector: str | None = None,
         settle_ms: int = DEFAULT_SETTLE_MS,
         scroll: bool = True,
+        direct: bool = False,
     ) -> str:
-        """순수 CDP 로 HTML 을 읽는다(검색 주소면 검색창 입력 흐름)."""
+        """순수 CDP 로 HTML 을 읽는다(검색 주소면 검색창 입력 흐름).
+
+        ``direct=True`` 면 주소로 바로 이동한다(모바일 쇼핑처럼 검색창 입력이 로그인으로 튀는 곳).
+        """
         raw = self._raw.page
         site = raw_cdp.site_for_url(url)
         keyword = raw_cdp.keyword_from_url(url)
         try:
-            if site and keyword:
+            if site and keyword and not direct:
                 home_wait = max(int(settle_ms or 0), raw_cdp.HOME_SETTLE_MS)
                 content = raw.search(site, keyword, settle_ms=home_wait, scroll=scroll, fallback_url=url)
                 self._warmed.add(raw_cdp.SITES[site].home)

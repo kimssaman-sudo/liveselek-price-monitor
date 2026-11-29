@@ -952,3 +952,71 @@ def test_websocket_keeps_bytes_that_arrived_with_handshake():
     client.connect()
 
     assert client.recv_text() == '{"id":1,"result":{"ok":true}}'
+
+
+# ---------------------------------------------------------------- 네이버 대안 경로
+def test_site_for_url_recognizes_alternate_naver_routes():
+    assert raw_cdp.site_for_url("https://search.naver.com/search.naver?where=nexearch&query=청소기") == "naver_search"
+    assert raw_cdp.site_for_url("https://msearch.shopping.naver.com/search/all?query=청소기") == "naver_mobile"
+    assert raw_cdp.site_for_url("https://search.shopping.naver.com/search/all?query=청소기") == "naver"
+    assert raw_cdp.site_for_url("https://shopping.naver.com") == "naver"
+    assert raw_cdp.keyword_from_url("https://search.naver.com/search.naver?where=nexearch&query=카이스+시티트럭") == "카이스 시티트럭"
+
+
+def test_alternate_naver_search_urls():
+    assert raw_cdp.SITES["naver_search"].search_url("청소기").startswith(
+        "https://search.naver.com/search.naver?where=nexearch&query="
+    )
+    assert "sort=price_asc" in raw_cdp.SITES["naver_mobile"].search_url("청소기")
+    assert raw_cdp.SITES["naver_search"].home == "https://www.naver.com"
+
+
+def test_normalize_site_accepts_alternate_naver_names():
+    assert raw_cdp.normalize_site("naver_search") == "naver_search"
+    assert raw_cdp.normalize_site("통합검색") == "naver_search"
+    assert raw_cdp.normalize_site("naver_nexearch") == "naver_search"
+    assert raw_cdp.normalize_site("naver_mobile") == "naver_mobile"
+    assert raw_cdp.normalize_site("모바일쇼핑") == "naver_mobile"
+    assert raw_cdp.normalize_site("네이버 쇼핑") == "naver"
+
+
+def test_on_search_results_url_tells_nexearch_home_apart():
+    class UrlCDP:
+        def __init__(self, url):
+            self.url = url
+
+        def send(self, method, params=None):
+            return {"currentIndex": 0, "entries": [{"url": self.url}]}
+
+        def close(self):
+            pass
+
+    spec = raw_cdp.SITES["naver_search"]
+    results = "https://search.naver.com/search.naver?where=nexearch&query=%EC%B9%B4%EC%9D%B4%EC%8A%A4"
+    assert raw_cdp.RawCDPPage(UrlCDP(results)).on_search_results_url(spec) is True
+    assert raw_cdp.RawCDPPage(UrlCDP("https://www.naver.com/")).on_search_results_url(spec) is False
+    assert raw_cdp.RawCDPPage(UrlCDP("https://nid.naver.com/nidlogin.login?mode=form")).on_search_results_url(spec) is False
+
+
+def test_nexearch_search_waits_for_captcha_in_visible_window():
+    """통합검색도 네이버이므로 확인 창이 뜨면 창이 보일 때 사람이 풀기를 기다린다."""
+    cdp = FakeCDP(html=CAPTCHA_HTML)
+    page = raw_cdp.RawCDPPage(cdp, sleep=lambda _s: None, headless=False)
+
+    assert page._needs_captcha_wait(CAPTCHA_HTML, raw_cdp.SITES["naver_search"]) is True
+    assert page._needs_captcha_wait(CAPTCHA_HTML, raw_cdp.SITES["naver_mobile"]) is True
+
+    hidden = raw_cdp.RawCDPPage(cdp, sleep=lambda _s: None, headless=True)
+    assert hidden._needs_captcha_wait(CAPTCHA_HTML, raw_cdp.SITES["naver_search"]) is False
+
+
+def test_nexearch_search_flow_goes_home_then_types_keyword():
+    html = "<html><body>" + ("쇼핑 결과 " * 200) + '"productName"' + "</body></html>"
+    cdp = FakeCDP(html=html, input_nodes=[21], enter_url="https://search.naver.com/search.naver?where=nexearch&query=x")
+    page = raw_cdp.RawCDPPage(cdp, sleep=lambda _s: None)
+
+    page.search("naver_search", "카이스 시티트럭", settle_ms=0, submit_wait_ms=0, scroll=False)
+
+    assert cdp.params_for("Page.navigate")[0] == {"url": "https://www.naver.com"}
+    assert page.last_url.startswith("https://search.naver.com/search.naver")
+    assert "Input.insertText" in cdp.methods()

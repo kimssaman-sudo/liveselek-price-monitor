@@ -950,3 +950,50 @@ def test_raw_search_falls_back_to_search_url_when_box_missing():
 
     assert events == ["https://shopping.naver.com", "https://search.shopping.naver.com/search/all?query=%EC%B2%AD%EC%86%8C%EA%B8%B0&sort=asc"]
     assert raw_page.used_search_url_fallback is True
+
+
+# ---------------------------------------------------------------- 대안 경로(검색 주소로 바로)
+def test_search_html_direct_skips_search_box(fake_playwright, fake_raw_page, fake_cdp_launch):
+    """모바일 쇼핑처럼 검색창 입력이 로그인으로 튀는 곳은 검색 주소로 바로 들어간다."""
+    fake_playwright()
+    page = FakeRawPage()
+    fake_raw_page(page=page)
+    fake_cdp_launch()
+
+    with browser.PageFetcher() as fetcher:
+        html = fetcher.search_html("naver_mobile", "카이스 시티트럭", direct=True)
+
+    assert "상품" in html
+    assert page.search_calls == []
+    url = page.fetch_calls[0][0]
+    assert url.startswith("https://msearch.shopping.naver.com/search/all?query=")
+    assert "sort=price_asc" in url
+
+
+def test_fetch_direct_reads_url_without_search_box(fake_playwright, fake_raw_page, fake_cdp_launch):
+    fake_playwright()
+    page = FakeRawPage()
+    fake_raw_page(page=page)
+    fake_cdp_launch()
+
+    with browser.PageFetcher() as fetcher:
+        fetcher.fetch_direct("https://search.naver.com/search.naver?where=nexearch&query=%EC%B9%B4%EC%9D%B4%EC%8A%A4")
+
+    assert page.search_calls == []
+    assert page.fetch_calls[0][0].startswith("https://search.naver.com/search.naver")
+    assert "https://www.naver.com" in page.navigated        # 첫 방문이면 홈을 한 번 거친다
+
+
+def test_html_with_nexearch_url_types_into_naver_search_box(fake_playwright, fake_raw_page, fake_cdp_launch):
+    """통합검색 주소는 네이버 첫 화면 검색창에 입력하는 흐름을 쓴다(사람과 같은 동작)."""
+    fake_playwright()
+    page = FakeRawPage()
+    fake_raw_page(page=page)
+    fake_cdp_launch()
+
+    with browser.PageFetcher() as fetcher:
+        fetcher.html("https://search.naver.com/search.naver?where=nexearch&query=%EC%B9%B4%EC%9D%B4%EC%8A%A4")
+
+    assert page.search_calls[0][0] == "naver_search"
+    assert page.search_calls[0][1] == "카이스"
+    assert page.fetch_calls == []

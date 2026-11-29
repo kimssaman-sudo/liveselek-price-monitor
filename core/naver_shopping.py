@@ -3,12 +3,21 @@
 네이버 공식 쇼핑 검색 API 가 2026-07-31 종료되어, 키 없이도 돌아가도록
 검색 결과 페이지에 들어 있는 데이터(JSON)를 먼저 읽고, 안 되면 화면(HTML) 구조를 읽는다.
 
-검색 주소: https://search.shopping.naver.com/search/all?query=검색어&sort=asc
+읽는 경로(막히면 다음 경로로 자동 재시도)
+1. 쇼핑 검색  https://search.shopping.naver.com/search/all?query=검색어&sort=asc
+2. 통합검색   https://search.naver.com/search.naver?where=nexearch&query=검색어  (검색 결과의 쇼핑 영역)
+3. 모바일 쇼핑 https://msearch.shopping.naver.com/search/all?query=검색어&sort=price_asc
+
+1번이 '자동 접속 확인(CAPTCHA)'·로그인 요구·접근 제한으로 막히면 2번 → 3번 순서로 다시 시도한다.
+2번 통합검색은 상품 카드 8개 정도를 주지만 상품명·가격·판매처·링크·배송비가 모두 들어 있어
+최저가 확인에는 충분하다.
 """
 
 from __future__ import annotations
 
+import html as html_lib
 import json
+import logging
 import re
 from urllib.parse import quote
 
@@ -16,8 +25,17 @@ from bs4 import BeautifulSoup
 
 from . import shipping
 
+log = logging.getLogger(__name__)
+
 BASE_URL = "https://search.shopping.naver.com"
 SEARCH_URL = BASE_URL + "/search/all?query={query}&sort=asc"
+#: 대안 2 — 네이버 통합검색(검색 결과 안의 쇼핑 영역).
+NEXEARCH_URL = "https://search.naver.com/search.naver?where=nexearch&query={query}"
+#: 대안 3 — 모바일 쇼핑.
+MOBILE_SEARCH_URL = "https://msearch.shopping.naver.com/search/all?query={query}&sort=price_asc"
+#: 각 경로를 읽었을 때 점검 기록에 남길 한 줄.
+ROUTE_NOTE_NEXEARCH = "네이버 쇼핑이 막혀 통합검색(검색 결과의 쇼핑 영역)에서 읽었습니다."
+ROUTE_NOTE_MOBILE = "네이버 쇼핑·통합검색이 막혀 모바일 쇼핑에서 읽었습니다."
 
 KNOWN_MALLS = [
     "11번가", "G마켓", "지마켓", "옥션", "쿠팡", "스마트스토어", "네이버", "SSG", "롯데온",
@@ -107,6 +125,16 @@ def looks_like_login_page(html: str) -> bool:
 
 def search_url(keyword: str) -> str:
     return SEARCH_URL.format(query=quote(str(keyword).strip()))
+
+
+def nexearch_url(keyword: str) -> str:
+    """대안 2 — 네이버 통합검색 주소."""
+    return NEXEARCH_URL.format(query=quote(str(keyword).strip()))
+
+
+def mobile_search_url(keyword: str) -> str:
+    """대안 3 — 모바일 쇼핑 검색 주소."""
+    return MOBILE_SEARCH_URL.format(query=quote(str(keyword).strip()))
 
 
 def _to_int(value) -> int:
@@ -455,6 +483,280 @@ def _dedupe(items: list[dict]) -> list[dict]:
     return result
 
 
+# ---------------------------------------------------- 통합검색(대안 2) 경로
+#: 통합검색 페이지에는 쇼핑 영역이 ``_INITIAL_STATE`` JSON 으로 통째로 들어 있다.
+_INITIAL_STATE_RE = re.compile(r"_INITIAL_STATE\s*=\s*")
+_TAG_RE = re.compile(r"<[^>]+>")
+_ESCAPED_SLASH_RE = re.compile(r"\\u002[fF]|\\/")
+
+
+def _plain(text) -> str:
+    """'<mark>카이스 시티트럭</mark> 4종' → '카이스 시티트럭 4종' (태그·엔티티·이스케이프 제거)."""
+    raw = str(text or "")
+    raw = _ESCAPED_SLASH_RE.sub("/", raw)
+    raw = _TAG_RE.sub("", raw)
+    return _clean(html_lib.unescape(raw))
+
+
+def _json_object_at(text: str, start: int) -> str | None:
+    """text[start] 가 '{' 일 때 짝이 맞는 객체 문자열을 잘라 준다."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start: index + 1]
+    return None
+
+
+def extract_search_state(html: str) -> dict | None:
+    """통합검색 페이지에 심어진 쇼핑 영역 JSON(``_INITIAL_STATE``)을 꺼낸다."""
+    text = html or ""
+    for match in _INITIAL_STATE_RE.finditer(text):
+        head = text[max(0, match.start() - 240): match.start()]
+        if "shopping" not in head:
+            continue
+        start = match.end()
+        while start < len(text) and text[start] in " \t\r\n":
+            start += 1
+        if start >= len(text) or text[start] != "{":
+            continue
+        raw = _json_object_at(text, start)
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
+
+
+def _walk_search_cards(node, out: list, depth: int = 0) -> None:
+    """통합검색 JSON 안에서 쇼핑 상품 카드(상품명 + 가격)를 모은다."""
+    if depth > 40:
+        return
+    if isinstance(node, dict):
+        has_price = any(key in node for key in ("discountedSalePrice", "salePrice", "lowPrice", "price"))
+        if node.get("productName") and has_price:
+            out.append(node)
+            return
+        for value in node.values():
+            _walk_search_cards(value, out, depth + 1)
+    elif isinstance(node, list):
+        for value in node:
+            _walk_search_cards(value, out, depth + 1)
+
+
+def _card_link(node: dict) -> str:
+    """카드의 상품 주소(판매처 실제 주소 → 네이버 경유 주소 → 카탈로그)."""
+    for key in ("productUrl", "productClickUrl", "mallProductUrl", "crUrl", "link"):
+        value = node.get(key)
+        if isinstance(value, dict):
+            for sub in ("pcUrl", "mobileUrl", "url"):
+                url = _ESCAPED_SLASH_RE.sub("/", str(value.get(sub) or "")).strip()
+                if url.startswith("http"):
+                    return url
+        elif isinstance(value, str):
+            url = _ESCAPED_SLASH_RE.sub("/", value).strip()
+            if url.startswith("http"):
+                return url
+    product_id = str(node.get("nvMid") or node.get("catalogMatchingId") or node.get("id") or "")
+    return f"{BASE_URL}/catalog/{product_id}" if product_id else ""
+
+
+def _card_price(node: dict) -> int:
+    for key in ("discountedSalePrice", "salePrice", "lowPrice", "price", "mobilePrice"):
+        price = _to_int(node.get(key))
+        if price > 0:
+            return price
+    extra = node.get("shoppingExtraInfo")
+    if isinstance(extra, dict):
+        price = _to_int(extra.get("discountedKRWSalePrice"))
+        if price > 0:
+            return price
+    return 0
+
+
+def _card_shipping(node: dict) -> int | None:
+    """카드의 배송비(0 = 무료, 읽지 못하면 None)."""
+    info = node.get("productDeliveryInfo")
+    if isinstance(info, dict) and "deliveryFee" in info:
+        return shipping.to_fee(info.get("deliveryFee"))
+    return None
+
+
+def _item_from_search_card(node: dict) -> dict | None:
+    title = _plain(node.get("productName"))
+    if not title:
+        return None
+    price = _card_price(node)
+    if price <= 0:
+        return None
+    mall = _clean(node.get("mallName"))
+    if not mall:
+        extra = node.get("shoppingExtraInfo")
+        count = _to_int(extra.get("mallCount")) if isinstance(extra, dict) else _to_int(node.get("mallCount"))
+        mall = "네이버(여러 판매처)" if count > 0 else "네이버"
+    shipping_fee = _card_shipping(node)
+    rocket = "로켓배송" in json.dumps(node, ensure_ascii=False)
+    if rocket and shipping_fee is None:
+        shipping_fee = 0
+    product_id = str(node.get("nvMid") or node.get("catalogMatchingId") or node.get("id") or "")
+    return {
+        "source": "naver",
+        "mall": mall,
+        "title": title,
+        "price": price,
+        "link": _card_link(node),
+        "product_id": product_id,
+        "shipping_fee": shipping_fee,
+        "rocket": rocket,
+        "paid_shipping": bool(shipping_fee and shipping_fee > 0),
+    }
+
+
+def _items_from_search_state(html: str, limit: int) -> list[dict]:
+    state = extract_search_state(html)
+    if not state:
+        return []
+    nodes: list[dict] = []
+    _walk_search_cards(state, nodes)
+    items = [item for item in (_item_from_search_card(node) for node in nodes) if item]
+    return _dedupe(items)[:limit]
+
+
+#: 통합검색 쇼핑 카드의 상품 링크에 들어가는 표시.
+_CARD_LINK_MARKERS = ("cr3.shopping.naver.com", "nv_mid=", "/catalog/")
+_MALL_CLASS = "iMhVFYLc"
+
+
+def _items_from_search_dom(html: str, limit: int) -> list[dict]:
+    """JSON 이 없을 때(개편·지연 렌더링) 통합검색 쇼핑 카드의 HTML 을 읽는다."""
+    soup = BeautifulSoup(html or "", "html.parser")
+    items: list[dict] = []
+    for node in soup.find_all("li"):
+        link = ""
+        for anchor in node.find_all("a", href=True):
+            href = str(anchor["href"])
+            if any(marker in href for marker in _CARD_LINK_MARKERS):
+                link = href
+                break
+        if not link:
+            continue
+
+        title = ""
+        mark = node.find("mark")
+        if mark is not None and mark.parent is not None:
+            title = _plain(mark.parent.get_text(" ", strip=True))
+        if not title:
+            image = node.find("img", alt=True)
+            if image is not None:
+                title = _plain(image.get("alt"))
+        if len(title) < 2:
+            continue
+
+        text = _clean(node.get_text(" ", strip=True))
+        # 배송비 앞부분에서 **마지막** 금액이 실제 판매가다(그 앞에 '할인 전 판매가'·정가가 온다).
+        price_text = text.split("배송비")[0]
+        prices = re.findall(r"([0-9][0-9,]{2,})\s*원", price_text)
+        price = _to_int(prices[-1]) if prices else 0
+        if price <= 0:
+            continue
+
+        mall = "네이버"
+        mall_node = node.find(class_=lambda value: value and _MALL_CLASS in value)
+        mall_text = _clean(mall_node.get_text(" ", strip=True)) if mall_node is not None else ""
+        if mall_text:
+            mall = "네이버(여러 판매처)" if mall_text.startswith("판매처") else mall_text
+
+        shipping_fee = None
+        fee_match = re.search(r"배송비\s*(무료|[0-9][0-9,]*)", text)
+        if fee_match:
+            found = fee_match.group(1)
+            shipping_fee = 0 if found == "무료" else _to_int(found)
+
+        rocket = "로켓배송" in text
+        if rocket and shipping_fee is None:
+            shipping_fee = 0
+        items.append(
+            {
+                "source": "naver",
+                "mall": mall,
+                "title": title,
+                "price": price,
+                "link": link,
+                "product_id": "",
+                "shipping_fee": shipping_fee,
+                "rocket": rocket,
+                "paid_shipping": bool(shipping_fee and shipping_fee > 0),
+            }
+        )
+        if len(items) >= limit:
+            break
+    return _dedupe(items)
+
+
+def parse_nexearch_html(html: str, limit: int = 30) -> list[dict]:
+    """네이버 통합검색 결과 HTML → 쇼핑 영역의 상품 목록(가격 오름차순)."""
+    block = detect_block(html)
+    if block:
+        raise NaverShoppingBlocked(block)
+
+    items = _items_from_search_state(html, limit)
+    if not items:
+        items = _items_from_search_dom(html, limit)
+    if not items:
+        title = page_title(html)
+        found = f" (지금 페이지 제목: '{title}')" if title else ""
+        raise NaverShoppingParseError(
+            "네이버 통합검색에서 쇼핑 상품을 읽지 못했습니다" + found + ". "
+            "검색 결과에 쇼핑 영역이 없거나, 통합검색 화면 구조가 바뀌었거나, 결과가 없을 수 있습니다."
+        )
+    return items
+
+
+def parse_mobile_html(html: str, limit: int = 30) -> list[dict]:
+    """네이버 모바일 쇼핑(msearch) 검색 결과 HTML → 상품 목록(가격 오름차순).
+
+    모바일 쇼핑도 데스크톱과 같은 React 데이터(``__NEXT_DATA__``·스트리밍 JSON)를 쓰므로
+    쇼핑 검색과 같은 읽기 순서(JSON → 스트리밍 JSON → 화면)를 그대로 쓴다.
+    """
+    block = detect_block(html)
+    if block:
+        raise NaverShoppingBlocked(block)
+
+    items = _items_from_json(html, limit)
+    if not items:
+        items = _items_from_rsc(_rsc_text(html), limit)
+    if not items:
+        items = _items_from_dom(html, limit)
+    if not items:
+        title = page_title(html)
+        found = f" (지금 페이지 제목: '{title}')" if title else ""
+        raise NaverShoppingParseError(
+            "네이버 모바일 쇼핑 페이지에서 상품을 읽지 못했습니다" + found + ". "
+            "로그인 화면으로 넘어갔거나, 화면 구조가 바뀌었거나, 결과가 없을 수 있습니다."
+        )
+    return items
+
+
 # ---------------------------------------------------------------- 공개 함수
 def parse_search_html(html: str, limit: int = 30) -> list[dict]:
     """검색 결과 페이지 HTML → 상품 목록(가격 오름차순)."""
@@ -478,18 +780,77 @@ def parse_search_html(html: str, limit: int = 30) -> list[dict]:
     return items
 
 
-def search(keyword: str, fetcher, limit: int = 30) -> list[dict]:
-    """검색어로 네이버 쇼핑 결과를 받아 파싱한다.
+def _fetch_search(fetcher, site: str, keyword: str, url: str) -> str:
+    """검색창 흐름(사람과 같은 동작)으로 HTML 을 가져온다."""
+    searcher = getattr(fetcher, "search_html", None)
+    if callable(searcher):
+        return searcher(site, keyword, fallback_url=url)
+    return fetcher.html(url)
+
+
+def _fetch_direct(fetcher, url: str) -> str:
+    """주소로 바로 들어가 HTML 을 가져온다(검색창이 로그인으로 튀는 모바일 쇼핑용)."""
+    direct = getattr(fetcher, "fetch_direct", None)
+    if callable(direct):
+        return direct(url)
+    return fetcher.html(url)
+
+
+def _failure_message(failures: list[tuple[str, str]]) -> str:
+    head = "네이버 쇼핑·통합검색·모바일 쇼핑 어느 경로에서도 상품을 읽지 못했습니다. "
+    messages = []
+    for _name, message in failures:
+        if message not in messages:
+            messages.append(message)
+    if len(messages) == 1:  # 브라우저 자체를 못 열었을 때처럼 세 경로가 같은 이유로 막힌 경우
+        return head + messages[0]
+    return head + " / ".join(f"{name}: {message}" for name, message in failures)
+
+
+def search(keyword: str, fetcher, limit: int = 30, notes: list | None = None) -> list[dict]:
+    """검색어로 네이버 상품을 받아 파싱한다.
 
     fetcher 는 browser.PageFetcher 처럼 .search_html(site, keyword, ...) 또는 .html(url) 을 가진 객체.
     search_html 이 있으면 검색창에 직접 입력해 검색하고(사람과 같은 동작), 없으면 검색 주소로 바로 들어간다.
+
+    쇼핑 검색이 막히면(CAPTCHA·로그인 요구·접근 제한·화면 구조 변경) 포기하지 않고
+    통합검색 → 모바일 쇼핑 순서로 자동 재시도한다. 어느 경로로 읽었는지는
+    ``notes`` 목록에 한 줄씩 덧붙인다(점검 기록용).
     """
-    if not str(keyword or "").strip():
+    word = str(keyword or "").strip()
+    if not word:
         return []
-    url = search_url(keyword)
-    searcher = getattr(fetcher, "search_html", None)
-    if callable(searcher):
-        html = searcher("naver", keyword, fallback_url=url)
-    else:
-        html = fetcher.html(url)
-    return parse_search_html(html, limit=limit)
+
+    routes = (
+        ("네이버 쇼핑", lambda: _fetch_search(fetcher, "naver", word, search_url(word)), parse_search_html, ""),
+        (
+            "네이버 통합검색",
+            lambda: _fetch_search(fetcher, "naver_search", word, nexearch_url(word)),
+            parse_nexearch_html,
+            ROUTE_NOTE_NEXEARCH,
+        ),
+        (
+            "네이버 모바일 쇼핑",
+            lambda: _fetch_direct(fetcher, mobile_search_url(word)),
+            parse_mobile_html,
+            ROUTE_NOTE_MOBILE,
+        ),
+    )
+
+    failures: list[tuple[str, str]] = []
+    for name, fetch, parse, note in routes:
+        try:
+            items = parse(fetch(), limit=limit)
+        except Exception as exc:  # 막힘·구조 변경·브라우저 오류 모두 다음 경로로 넘어간다
+            message = str(exc) or type(exc).__name__
+            log.warning("네이버 %s 경로 실패: %s", name, message)
+            failures.append((name, message))
+            continue
+        if not items:
+            failures.append((name, "상품이 없습니다."))
+            continue
+        if note and notes is not None:
+            notes.append(note)
+        return items
+
+    raise NaverShoppingBlocked(_failure_message(failures))
