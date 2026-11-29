@@ -419,6 +419,74 @@ def test_history_tab_has_filters_and_csv(app_test):
     assert len(app_test.dataframe) >= 1
 
 
+def test_sidebar_expand_button_is_never_hidden(app_test):
+    """사이드바를 접었을 때 나오는 [>] 펼치기 버튼을 숨기는 규칙이 없고, 늘 보이게 못박았는가.
+
+    Streamlit 1.67 은 그 버튼을 상단 도구줄(stToolbar) 안에 넣는다. 도구줄을 통째로 숨기면
+    다시 펼 방법이 사라지므로(2026-11-29 지적), 도구줄을 숨기지 않는지 함께 본다.
+    """
+    app_test.run()
+    assert not app_test.exception
+    css = "\n".join(str(block.value) for block in app_test.markdown)
+    for selector in ('[data-testid="stExpandSidebarButton"]', '[data-testid="collapsedControl"]'):
+        assert selector in css
+    assert "display:flex !important" in css
+    assert "visibility:visible !important" in css
+    assert "z-index:99999 !important" in css
+    # 도구줄을 display:none 하는 규칙이 남아 있으면 안 된다.
+    for line in css.splitlines():
+        if "display:none" in line and "stToolbar\"" in line and "Actions" not in line:
+            raise AssertionError(f"도구줄을 숨기는 규칙: {line.strip()}")
+
+
+def test_settings_tab_has_login_and_update_buttons(app_test):
+    """설정 탭 맨 위에서도 로그인 창·업데이트를 누를 수 있는가(사이드바를 접어 둔 상태 대비)."""
+    app_test.run()
+    assert not app_test.exception
+    labels = [str(button.label) for button in app_test.button]
+    assert labels.count("🌐 네이버·쿠팡 로그인 창 열기") >= 2
+    assert labels.count("🔄 업데이트 받기") >= 2
+    for key in ("settings_open_login_window", "settings_run_update"):
+        assert app_test.button(key=key) is not None
+
+
+def test_settings_login_button_opens_window(app_test, monkeypatch):
+    from core import login_window
+
+    called = {}
+
+    def fake_open(**kwargs):
+        called["yes"] = True
+        return {"ok": True, "pid": 4321, "log": "data/browser_login.log"}
+
+    monkeypatch.setattr(login_window, "open_login_window", fake_open)
+    app_test.run()
+    app_test.button(key="settings_open_login_window").click().run()
+
+    assert called.get("yes") is True
+    assert not app_test.exception
+    messages = [str(item.value) for item in app_test.success]
+    assert any("한 번만 로그인" in text and "창을 닫아" in text for text in messages)
+
+
+def test_settings_update_button_reports_completion(app_test, monkeypatch):
+    from core import updater
+
+    monkeypatch.setattr(
+        updater,
+        "update_now",
+        lambda base_dir=None, remote_sha=None: {
+            "ok": True, "up_to_date": False, "applied": ["app.py"], "remote": "2" * 40,
+        },
+    )
+    app_test.run()
+    app_test.button(key="settings_run_update").click().run()
+
+    assert not app_test.exception
+    messages = [str(item.value) for item in app_test.success]
+    assert any("업데이트 완료" in text for text in messages)
+
+
 def test_main_block_is_centered_when_sidebar_toggles(app_test):
     """사이드바를 열든 닫든 본문이 화면 가운데 같은 폭으로 놓이도록 하는 CSS가 들어 있는가."""
     app_test.run()

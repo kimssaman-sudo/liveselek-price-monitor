@@ -6,6 +6,7 @@
 - 왼쪽(사이드바): 브랜드·현재 상태·로그인 창·업데이트만 아주 짧게
 - 맨 위: 한 줄 요약(KPI) 카드 + [지금 바로 전체 점검] + [새 공구 상품 등록]
 - 탭: 점검 결과 / 감시 상품 / 점검 이력 / 설정 / 도움말
+  (로그인 창·업데이트는 사이드바를 접어 둔 때를 위해 [⚙️ 설정] 탭 맨 위에도 같이 둔다)
 """
 
 from __future__ import annotations
@@ -77,8 +78,26 @@ CSS = """
   padding:1.5rem 2rem 3rem 2rem;
 }
 header[data-testid="stHeader"]{background:transparent; height:auto;}
-[data-testid="stToolbar"], [data-testid="stDecoration"], [data-testid="stStatusWidget"],
-#MainMenu, footer{display:none !important;}
+/* 상단 도구줄(stToolbar)은 통째로 숨기지 않는다. Streamlit 1.67 은 사이드바를 접었을 때만 나오는
+   [>] 펼치기 버튼을 이 도구줄 안에 넣기 때문에, 도구줄을 숨기면 다시 펼 방법이 사라진다(2026-11-29 지적).
+   숨길 것은 메뉴·배포 단추·상태 표시뿐이다. */
+[data-testid="stDecoration"], [data-testid="stStatusWidget"], [data-testid="stAppDeployButton"],
+[data-testid="stToolbarActions"], #MainMenu, footer{display:none !important;}
+/* [>] 펼치기 버튼은 어떤 규칙에도 숨거나 가려지지 않도록 못박는다. (상단 머리말은 화면 위에 떠 있는 층이라
+   여기서 보이게 두면 본문 위에 그대로 잡힌다.) */
+[data-testid="stExpandSidebarButton"],
+[data-testid="collapsedControl"],
+[data-testid="stSidebarCollapsedControl"]{
+  display:flex !important; visibility:visible !important; opacity:1 !important;
+  z-index:99999 !important; pointer-events:auto !important;
+}
+[data-testid="stExpandSidebarButton"] button,
+[data-testid="collapsedControl"] button,
+[data-testid="stSidebarCollapsedControl"] button{
+  display:flex !important; visibility:visible !important; opacity:1 !important; pointer-events:auto !important;
+}
+/* 펼친 상태에서 접는 [<] 버튼도 늘 보이게 둔다. */
+[data-testid="stSidebarCollapseButton"]{display:flex !important; visibility:visible !important;}
 .stApp{background:#f7f8fa;}
 [data-testid="stSidebar"]{background:#fff; border-right:1px solid var(--ls-line);}
 [data-testid="stSidebar"]{min-width:272px; max-width:272px;}
@@ -405,6 +424,51 @@ def on_product_toggle(product_id: str, key: str) -> None:
     flash(f"'{product['name']}' 감시를 {'켰습니다' if product['enabled'] else '껐습니다'}.")
 
 
+# ---------------------------------------------------------------- 로그인 창·업데이트(공용 동작)
+LOGIN_BUTTON_LABEL = "🌐 네이버·쿠팡 로그인 창 열기"
+LOGIN_BUTTON_HELP = (
+    "보이는 크롬 창이 열립니다. 네이버·쿠팡에 로그인한 뒤 창을 닫으면 다음 점검부터 로그인 상태로 읽습니다."
+)
+UPDATE_BUTTON_LABEL = "🔄 업데이트 받기"
+UPDATE_BUTTON_HELP = (
+    "새 버전이 있으면 프로그램 코드를 받아 바꿔 줍니다. 상품·설정·이력(data 폴더)은 그대로 남습니다."
+)
+
+
+def open_login_window_action() -> None:
+    """네이버·쿠팡 로그인 창을 연다. 왼쪽 사이드바와 [⚙️ 설정] 탭이 같은 동작을 쓴다."""
+    with st.spinner("로그인 창을 여는 중입니다…"):
+        outcome = login_window.open_login_window()
+    if outcome.get("ok"):
+        flash(login_window.LOGIN_GUIDE)
+    else:
+        flash(outcome.get("message") or "로그인 창을 열지 못했습니다.", "error")
+    st.rerun()
+
+
+def run_update_action() -> None:
+    """GitHub main 의 최신 코드를 받아 적용한다. 사이드바·설정 탭이 같은 동작을 쓴다."""
+    outcome, problem = None, None
+    with st.spinner("최신 버전을 확인하고 있습니다…"):
+        try:
+            outcome = updater.update_now()
+        except updater.UpdaterError as exc:
+            problem = str(exc)
+        except Exception as exc:  # 뜻밖의 오류로 화면이 죽지 않게
+            problem = f"예상하지 못한 문제가 생겼습니다({exc})."
+    if problem:
+        flash(f"업데이트하지 못했습니다: {problem}", "error")
+    elif outcome.get("up_to_date"):
+        flash(f"이미 최신 버전입니다({updater.short_sha(outcome.get('remote'))}).")
+    else:
+        changed = len(outcome.get("applied", []))
+        flash(
+            f"업데이트 완료! ({updater.short_sha(outcome.get('remote'))} · {changed}개 파일) "
+            "창을 닫고 `2_프로그램실행.bat`을 다시 열어 주세요."
+        )
+    st.rerun()
+
+
 # ---------------------------------------------------------------- 사이드바(짧게)
 with st.sidebar:
     st.markdown('<div class="ls-brand">🛍️ 리브셀렉 최저가 감시</div>', unsafe_allow_html=True)
@@ -423,47 +487,23 @@ with st.sidebar:
     st.markdown(status_html, unsafe_allow_html=True)
 
     if st.button(
-        "🌐 네이버·쿠팡 로그인 창 열기",
+        LOGIN_BUTTON_LABEL,
         use_container_width=True,
         key="open_login_window",
-        help="보이는 크롬 창이 열립니다. 네이버·쿠팡에 로그인한 뒤 창을 닫으면 다음 점검부터 로그인 상태로 읽습니다.",
+        help=LOGIN_BUTTON_HELP,
     ):
-        with st.spinner("로그인 창을 여는 중입니다…"):
-            outcome = login_window.open_login_window()
-        if outcome.get("ok"):
-            flash(login_window.LOGIN_GUIDE)
-        else:
-            flash(outcome.get("message") or "로그인 창을 열지 못했습니다.", "error")
-        st.rerun()
+        open_login_window_action()
 
     st.divider()
     version_info = updater.local_version() or {}
     st.caption(f"지금 버전: {updater.short_sha(version_info.get('sha')) if version_info else '아직 기록 없음'}")
     if st.button(
-        "🔄 업데이트 받기",
+        UPDATE_BUTTON_LABEL,
         use_container_width=True,
         key="run_update",
-        help="새 버전이 있으면 프로그램 코드를 받아 바꿔 줍니다. 상품·설정·이력(data 폴더)은 그대로 남습니다.",
+        help=UPDATE_BUTTON_HELP,
     ):
-        outcome, problem = None, None
-        with st.spinner("최신 버전을 확인하고 있습니다…"):
-            try:
-                outcome = updater.update_now()
-            except updater.UpdaterError as exc:
-                problem = str(exc)
-            except Exception as exc:  # 뜻밖의 오류로 화면이 죽지 않게
-                problem = f"예상하지 못한 문제가 생겼습니다({exc})."
-        if problem:
-            flash(f"업데이트하지 못했습니다: {problem}", "error")
-        elif outcome.get("up_to_date"):
-            flash(f"이미 최신 버전입니다({updater.short_sha(outcome.get('remote'))}).")
-        else:
-            changed = len(outcome.get("applied", []))
-            flash(
-                f"업데이트 완료! ({updater.short_sha(outcome.get('remote'))} · {changed}개 파일) "
-                "창을 닫고 `2_프로그램실행.bat`을 다시 열어 주세요."
-            )
-        st.rerun()
+        run_update_action()
 
     st.caption("사용설명서: 프로그램 폴더의 **사용설명서.txt**")
 
@@ -1118,7 +1158,32 @@ with tab_history:
 # ---------------------------------------------------------------- 설정
 with tab_settings:
     st.markdown('<div class="ls-section-title">설정</div>', unsafe_allow_html=True)
-    st.caption("여기서 바꾼 값은 아래 [💾 설정 저장]을 눌러야 반영됩니다. (네이버·쿠팡 로그인 창은 왼쪽 위 버튼)")
+    st.caption("여기서 바꾼 값은 아래 [💾 설정 저장]을 눌러야 반영됩니다.")
+
+    # 사이드바를 접어 두어도 찾을 수 있게 로그인 창·업데이트를 여기에도 둔다(왼쪽 사이드바와 같은 동작).
+    quick1, quick2 = st.columns(2)
+    with quick1:
+        if st.button(
+            LOGIN_BUTTON_LABEL,
+            use_container_width=True,
+            key="settings_open_login_window",
+            help=LOGIN_BUTTON_HELP,
+        ):
+            open_login_window_action()
+    with quick2:
+        if st.button(
+            UPDATE_BUTTON_LABEL,
+            use_container_width=True,
+            key="settings_run_update",
+            help=UPDATE_BUTTON_HELP,
+        ):
+            run_update_action()
+    settings_version = updater.local_version() or {}
+    st.caption(
+        "지금 버전: "
+        + (updater.short_sha(settings_version.get("sha")) if settings_version else "아직 기록 없음")
+        + " · 사이드바를 접어 두어도 여기서 로그인 창과 업데이트를 그대로 쓸 수 있습니다."
+    )
 
     left, right = st.columns(2)
 
@@ -1259,6 +1324,8 @@ with tab_help:
    표의 '상품가 / 배송비 / 실구매가 / 배송유형' 열을 보면 왜 그런지 바로 알 수 있습니다.
    배송비를 읽지 못한 상품은 '배송비 별도확인'으로 표시됩니다.
 6. **이력**: [📜 점검 이력] 탭에서 기간·상품·상태로 걸러 보고, CSV로 내려받아 엑셀에서 볼 수 있습니다.
+7. **로그인 창·업데이트**: 왼쪽 사이드바나 **[⚙️ 설정]** 탭 맨 위의 **[🌐 네이버·쿠팡 로그인 창 열기]**·**[🔄 업데이트 받기]** 로 실행합니다.
+   사이드바를 접었을 때는 화면 왼쪽 위 **[>]** 를 누르면 다시 펼쳐집니다.
         """
     )
     st.info(
